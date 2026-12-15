@@ -953,4 +953,96 @@ contract ReferenceFrameAccountTest is Test {
         uint8 mode = delegateAccount.verify(abi.encodePacked(address(delegateValidator)));
         assertEq(mode, FrameConstants.APPROVE_EXECUTION_AND_PAYMENT);
     }
+
+    // -------------------------------------------------------------------------
+    // 13. Initialization Sealing & Caller Restriction
+    // -------------------------------------------------------------------------
+
+    function test_initialize_revertsAfterInstallModuleBootstrap() public {
+        address attacker = makeAddr("attacker");
+        HybridAgileValidator attackerValidator = new HybridAgileValidator(address(frameEnv));
+        bytes memory initData = abi.encode(_frameInitConfig());
+
+        // Case 1: Account bootstrapped via self-call `installModule` (Type 1, e.g. EIP-7702)
+        ReferenceFrameAccount selfBootstrapped = new ReferenceFrameAccount(address(frameEnv), false, address(0));
+        vm.prank(address(selfBootstrapped));
+        selfBootstrapped.installModule(MODULE_TYPE_VALIDATOR, address(validator), initData);
+        assertTrue(selfBootstrapped.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(validator), ""));
+
+        // Deployer cannot subsequently call `initialize`
+        vm.expectRevert(ReferenceFrameAccount.AlreadyInitialized.selector);
+        selfBootstrapped.initialize(address(attackerValidator), initData);
+
+        // Self cannot subsequently call `initialize`
+        vm.prank(address(selfBootstrapped));
+        vm.expectRevert(ReferenceFrameAccount.AlreadyInitialized.selector);
+        selfBootstrapped.initialize(address(attackerValidator), initData);
+
+        // Unauthenticated attacker cannot hijack via `initialize`
+        vm.prank(attacker);
+        vm.expectRevert(ReferenceFrameAccount.AlreadyInitialized.selector);
+        selfBootstrapped.initialize(address(attackerValidator), initData);
+
+        assertFalse(selfBootstrapped.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(attackerValidator), ""));
+        assertFalse(
+            selfBootstrapped.isModuleInstalled(
+                FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(attackerValidator), ""
+            )
+        );
+
+        // Case 2: Account bootstrapped via EntryPoint `installModule` (Type 11)
+        address customEntryPoint = makeAddr("customEntryPoint");
+        ReferenceFrameAccount epBootstrapped = new ReferenceFrameAccount(address(frameEnv), false, customEntryPoint);
+        assertEq(address(epBootstrapped.entryPoint()), customEntryPoint);
+
+        vm.prank(customEntryPoint);
+        epBootstrapped.installModule(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), initData);
+        assertTrue(epBootstrapped.isModuleInstalled(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), ""));
+
+        vm.expectRevert(ReferenceFrameAccount.AlreadyInitialized.selector);
+        epBootstrapped.initialize(address(attackerValidator), initData);
+
+        vm.prank(attacker);
+        vm.expectRevert(ReferenceFrameAccount.AlreadyInitialized.selector);
+        epBootstrapped.initialize(address(attackerValidator), initData);
+    }
+
+    function test_initialize_restrictsCallerToDeployerOrSelf() public {
+        address deployer = makeAddr("deployer");
+        address attacker = makeAddr("attacker");
+        bytes memory initData = abi.encode(_frameInitConfig());
+
+        // Deploy fresh account from `deployer`
+        vm.prank(deployer);
+        ReferenceFrameAccount freshAccount = new ReferenceFrameAccount(address(frameEnv), false, address(0));
+
+        // Third-party attacker (`attacker != deployer && attacker != address(freshAccount)`) MUST revert
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(OZAccount.AccountUnauthorized.selector, attacker));
+        freshAccount.initialize(address(validator), initData);
+        assertFalse(freshAccount.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(validator), ""));
+        assertFalse(freshAccount.isModuleInstalled(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), ""));
+
+        // Deployer succeeds
+        vm.prank(deployer);
+        freshAccount.initialize(address(validator), initData);
+        assertTrue(freshAccount.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(validator), ""));
+        assertTrue(freshAccount.isModuleInstalled(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), ""));
+
+        // Deploy another fresh account from `deployer`; self-call (`address(selfInitAccount)`) succeeds
+        vm.prank(deployer);
+        ReferenceFrameAccount selfInitAccount = new ReferenceFrameAccount(address(frameEnv), false, address(0));
+
+        vm.prank(address(selfInitAccount));
+        selfInitAccount.initialize(address(validator), initData);
+        assertTrue(selfInitAccount.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(validator), ""));
+        assertTrue(
+            selfInitAccount.isModuleInstalled(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), "")
+        );
+
+        // Once initialized, neither deployer nor self can re-initialize
+        vm.prank(deployer);
+        vm.expectRevert(ReferenceFrameAccount.AlreadyInitialized.selector);
+        selfInitAccount.initialize(address(validator), initData);
+    }
 }

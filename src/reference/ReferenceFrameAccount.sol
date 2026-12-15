@@ -71,7 +71,10 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
     /// @dev Configured ERC-4337 EntryPoint (defaults to `ERC4337Utils.ENTRYPOINT_V09`).
     IEntryPoint private immutable _ENTRY_POINT;
 
-    /// @dev Guards one-time `initialize`.
+    /// @dev Address that deployed this account instance (authorized alongside `address(this)` to call `initialize`).
+    address private immutable _DEPLOYER;
+
+    /// @dev Guards one-time `initialize`; permanently sealed by either `initialize` or any `_installModule` call.
     bool private _initialized;
 
     /// @dev Installed ERC-8286 Frame Validator modules (ERC-7579 module type ID 11).
@@ -94,14 +97,22 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
         FRAME_ENV = frameEnv_;
         USE_DELEGATE_APPROVE = useDelegateApprove_;
         _ENTRY_POINT = entryPoint_ == address(0) ? ERC4337Utils.ENTRYPOINT_V09 : IEntryPoint(entryPoint_);
+        _DEPLOYER = msg.sender;
     }
 
     /// @notice One-time bootstrap installing `validator` as both ERC-7579 Type 1 and ERC-8286 Type 11.
+    /// @dev Restricted to `_DEPLOYER` or `address(this)` (supporting factory/direct deploys, tests, and EIP-7702
+    ///      self-calls) and permanently sealed once either `initialize` or any `installModule` call succeeds.
+    ///      Deployment and initialization MUST still be performed atomically (e.g., via a factory or ERC-4337
+    ///      `initCode`) to avoid leaving an uninitialized account between deployment and setup.
     /// @param validator Dual-type validator contract (e.g. `HybridAgileValidator`).
     /// @param validatorInitData Initialization calldata forwarded to Type 1 `onInstall` (Type 11 receives `""`).
     function initialize(address validator, bytes calldata validatorInitData) external {
         if (_initialized) {
             revert AlreadyInitialized();
+        }
+        if (msg.sender != _DEPLOYER && msg.sender != address(this)) {
+            revert AccountUnauthorized(msg.sender);
         }
         if (validator == address(0)) {
             revert InvalidValidator();
@@ -299,6 +310,9 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
 
     /// @inheritdoc AccountERC7579Hooked
     function _installModule(uint256 moduleTypeId, address module, bytes memory initData) internal virtual override {
+        if (!_initialized) {
+            _initialized = true;
+        }
         if (moduleTypeId == FrameConstants.MODULE_TYPE_FRAME_VALIDATOR) {
             _installFrameValidator(module, initData);
             return;
