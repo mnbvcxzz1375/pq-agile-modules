@@ -1,0 +1,10 @@
+{
+  "name": "pq-agile-modules-fixtures",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dev-only offline NIST PQ fixture generator dependencies (never used in CI).",
+  "license": "MIT",
+  "dependencies": {
+    "@noble/post-quantum": "0.8.0"
+  }
+}
