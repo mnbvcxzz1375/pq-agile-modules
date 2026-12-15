@@ -29,3 +29,10 @@ remappings = [
     "account-abstraction/=lib/account-abstraction/contracts/",
     "forge-std/=lib/forge-std/src/",
 ]
+
+# Standalone Yul object with EIP-8141 verbatim opcodes (Foundry's solar parser only handles Solidity ASTs).
+# Compile separately with: solc --strict-assembly --evm-version osaka --optimize --bin src/frame/FrameEnvReal.yul
+skip = ["src/frame/FrameEnvReal.yul"]
+
+[fmt]
+ignore = ["src/frame/FrameEnvReal.yul"]
