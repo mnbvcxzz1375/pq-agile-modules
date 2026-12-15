@@ -2,7 +2,7 @@
 
 > **Target repository:** `ZKNoxHQ/ETHDILITHIUM` (Pull Request against `perf/dot-kernels` or `main`)
 > **Pinned upstream commit verified against:** `ZKNoxHQ/ETHDILITHIUM@3c8a728c0fa795678397f1c81fbd8204ca49aae8` (`perf/dot-kernels`, MIT)
-> **Status:** Ready to open as a standalone PR (source: `src/verifiers/ERC7913MlDsa44Adapter.sol`, tests: `test/unit/ERC7913Adapters.t.sol`)
+> **Status:** Ready to package as a standalone PR (prototype source: `src/verifiers/ERC7913MlDsa44Adapter.sol`, tests: `test/unit/ERC7913Adapters.t.sol` — see *Standalone PR Packaging Notes* below)
 
 ---
 
@@ -14,7 +14,7 @@
 
 ## Summary
 
-This PR introduces `ERC7913MlDsa44Adapter` (`1,651 B` runtime bytecode, MIT), a stateless ERC-7913 (`IERC7913SignatureVerifier`) adapter for `ZKNOX_dilithium` (standard NIST FIPS 204 ML-DSA-44, pure mode, empty context) designed for direct plug-and-play use with OpenZeppelin `SignatureChecker.isValidSignatureNow` and ERC-7579 / ERC-4337 smart accounts.
+This PR introduces `ERC7913MlDsa44Adapter` (`1,470 B` runtime bytecode, MIT), a stateless ERC-7913 (`IERC7913SignatureVerifier`) adapter for `ZKNOX_dilithium` (standard NIST FIPS 204 ML-DSA-44, pure mode, empty context) designed for direct plug-and-play use with OpenZeppelin `SignatureChecker.isValidSignatureNow` and ERC-7579 / ERC-4337 smart accounts.
 
 ---
 
@@ -30,10 +30,10 @@ While integrating `ZKNOX_dilithium` (`perf/dot-kernels`) into an ERC-7579 / ERC-
 - **ERC-7913 `signature` (`23,636 B`)**: `expandedPk (21,216 B) || rawSig (2,420 B)`.
 - Inside `verify(key, hash, signature)`, the adapter checks exact lengths (`32` and `23,636`), checks `keccak256(signature[:21216]) == bytes32(key)`, and only then delegates to `ZKNOX_dilithium`.
 
-### 2. Strict Non-Reverting ERC-7913 Compliance (Catching `BadPubKeyBlob()`)
+### 2. Strict Non-Reverting ERC-7913 Compliance (Catching `BadPubKeyBlob()`) & Returnbomb Safety
 `ZKNOX_dilithium.verify` reverts with `BadPubKeyBlob()` when passed a `21,216`-byte blob containing an invalid polynomial length header (for example, an all-zero blob or a mutated length header word). In ERC-4337 `validateUserOp` and ERC-7913 callers, **reverts during signature verification are prohibited** — a malformed signature must cleanly return `0xffffffff` (`INVALID_SIGNATURE`) to avoid bundler reputation penalties and invalidation loops.
 
-**Solution — Low-Level `staticcall` + Canonical Returndata Check:**
+**Solution — Bounded 32-Byte Assembly `staticcall` + Canonical Returndata Check:**
 ```solidity
 function verify(bytes calldata key, bytes32 hash, bytes calldata signature) external view returns (bytes4) {
     if (key.length != PK_HASH_LEN || signature.length != SIGNATURE_LEN) {
@@ -46,13 +46,18 @@ function verify(bytes calldata key, bytes32 hash, bytes calldata signature) exte
     }
 
     bytes calldata rawSig = signature[EXPANDED_PK_LEN:];
-    (bool ok, bytes memory result) =
-        DILITHIUM_VERIFIER.staticcall(abi.encodeCall(IERC7913SignatureVerifier.verify, (expandedPk, hash, rawSig)));
+    bytes memory callData = abi.encodeCall(IERC7913SignatureVerifier.verify, (expandedPk, hash, rawSig));
+    address verifier = DILITHIUM_VERIFIER;
+    bool ok;
+    bytes32 word;
+    assembly ("memory-safe") {
+        ok := staticcall(gas(), verifier, add(callData, 32), mload(callData), 0x00, 0x20)
+        ok := and(ok, eq(returndatasize(), 32))
+        word := mload(0x00)
+    }
 
-    if (
-        ok && result.length == 32
-            && abi.decode(result, (bytes32)) == bytes32(IERC7913SignatureVerifier.verify.selector)
-    ) {
+    // Require exact 32-byte canonical bytes4 encoding with zero trailing padding.
+    if (ok && word == bytes32(IERC7913SignatureVerifier.verify.selector)) {
         return IERC7913SignatureVerifier.verify.selector;
     }
 
@@ -62,35 +67,49 @@ function verify(bytes calldata key, bytes32 hash, bytes calldata signature) exte
 
 Key properties:
 - **Zero reverts** on wrong lengths, commitment mismatches, `BadPubKeyBlob()` reverts, out-of-range polynomial coefficients (`>= q`), or malformed returndata.
-- **Strictly `STATICCALL`** (`external view` + `.staticcall`), guaranteeing zero state mutation.
-- **Exact canonical 32-byte ABI `bytes4` check** (`result.length == 32 && abi.decode(result, (bytes32)) == bytes32(IERC7913SignatureVerifier.verify.selector)`), rejecting short/dirty trailing-bit returns without risking an `abi.decode` panic.
+- **Strictly `STATICCALL`** (`external view` + assembly `staticcall`), guaranteeing zero state mutation.
+- **Bounded 32-byte returndata copy** (`0x00, 0x20`) + `eq(returndatasize(), 32)` + exact `bytes32(selector)` check, rejecting short, oversized, returnbomb, or dirty-padding returns without risking an `abi.decode` panic or memory-expansion DoS.
+
+### Design Tradeoff: External Commitment Adapter vs. Direct `ZKNOX_dilithium` Patch
+- **Patching `ZKNOX_dilithium` directly** to return `0xffffffff` instead of reverting `BadPubKeyBlob()` is a clean upstream improvement for direct callers who already pass the full `21,216 B` `expandedPk` as `pk` — and we would be happy to submit that small patch alongside or ahead of this adapter.
+- However, a direct `ZKNOX_dilithium` patch alone does **not** solve ERC-7913's `key`-in-storage problem (`663` storage slots per signer). Keeping `ERC7913MlDsa44Adapter` as a thin stateless 32-byte commitment wrapper leaves `ZKNOX_dilithium`'s core assembly/ABI untouched while making it immediately consumable by any standard OpenZeppelin `SignatureChecker` / ERC-7579 account with a 52-byte signer (`adapter || pkHash`).
 
 ---
 
 ## Measured Gas & Calldata Numbers
 
-Measured on `solc 0.8.30`, `evm_version = "osaka"`, `via_ir = true`, `optimizer_runs = 1_000_000`, using real NIST FIPS 204 ML-DSA-44 vectors generated with `@noble/post-quantum` and ZKNox's `f1600_170.hex` Keccak-f[1600] helper (`ffi = false`):
+Measured on `solc 0.8.30`, `evm_version = "osaka"`, `via_ir = true`, `optimizer_runs = 1_000_000`, `isolate = true`, using real NIST FIPS 204 ML-DSA-44 vectors generated with `@noble/post-quantum` and ZKNox's `f1600_170.hex` Keccak-f[1600] helper (`ffi = false`):
 
 | Measurement | Gas | Notes |
 |---|---:|---|
-| Runtime bytecode size | `1,651 B` | Initcode: `1,824 B` |
-| `ERC7913MlDsa44Adapter.verify` (warm unit test) | `742,668` | Includes `keccak256(21,216 B)` commitment check + `ZKNOX_dilithium` |
-| `SignatureChecker.isValidSignatureNow` (warm unit test) | `743,262` | +594 gas OpenZeppelin ERC-7913 dispatch overhead |
-| Full 4337 `validateUserOp` (`ECDSA + ML-DSA-44`, cold) | `822,305` | `handleOps` calldata: `24,708 B` (`sig=23,936 B`, `78,510` tokens) |
-| Full 4337 `validateUserOp` (`P-256 EIP-7951 + ML-DSA-44`, cold) | `835,041` | `handleOps` calldata: `24,676 B` (`sig=23,904 B`, `78,475` tokens) |
+| Runtime bytecode size | `1,470 B` | Initcode: `1,643 B` |
+| `ERC7913MlDsa44Adapter.verify` (unit test, first call) | `750,010` | Includes cold account warming (`mlDsaAdapter` + `f1600Helper`) + `keccak256(21,216 B)` commitment check + bounded `staticcall` to `ZKNOX_dilithium` |
+| `SignatureChecker.isValidSignatureNow` (unit test, warm second call) | `743,092` | Warm verifier & helper accounts through OpenZeppelin `SignatureChecker` |
+| Full 4337 `validateUserOp` (`ECDSA + ML-DSA-44`, cold) | `779,828` | `handleOps` calldata: `24,708 B` (`sig=23,936 B`, `78,510` tokens) |
+| Full 4337 `validateUserOp` (`P-256 EIP-7951 + ML-DSA-44`, cold) | `792,094` | `handleOps` calldata: `24,676 B` (`sig=23,904 B`, `78,475` tokens) |
 
-### Note on EIP-7976 Calldata Floor & Future SSTORE2 Companion Option
-Because the commitment layout passes the `21,216 B` `expandedPk` in calldata on each signature, under EIP-7623 (Pectra, `40 gas/nonzero B`) execution still dominates (`806,100` floor vs. `1,157,345` exec+calldata), whereas under **EIP-7976** (`64 gas/nonzero B`) the L1 tx floor rises to **`1,277,160` gas**. A natural follow-up companion adapter (`ERC7913MlDsa44Sstore2Adapter`, where `key` is a 20-byte SSTORE2 pointer address and `signature` is just the `2,420 B` raw FIPS 204 signature) can eliminate ~90% of per-tx L1 calldata for high-frequency L1 accounts while keeping the exact same `ZKNOX_dilithium` core. We kept this first PR focused on the zero-deployment-overhead 32-byte commitment adapter.
+### Note on Calldata Layout vs. SSTORE2 (ZKNox ADR-007 / ADR-010 & EIP-8037)
+Passing the `21,216 B` `expandedPk` in calldata aligns directly with ZKNox's ADR-007 / ADR-010 rationale: avoiding multi-million-gas one-time SSTORE2 code-deposit costs (~4.3M+ gas today, and substantially more under state-creation gas repricings such as EIP-8037) keeps account creation and key rotation affordable. Under EIP-7623 (Pectra, `40 gas/nonzero B`), execution still dominates (`806,100` floor vs. `1,114,868` `validateUserOp` + standard calldata); under EIP-7976 (`64 gas/nonzero B`), L1 tx floors rise to `1,277,160` gas for `handleOps` (while L2 rollups avoid L1 calldata floors via EIP-4844 blobs). Accordingly, we intentionally keep this adapter calldata-backed with zero key-deployment overhead rather than proposing SSTORE2 as a default.
+
+---
+
+## Standalone PR Packaging Notes (Adapting From `pq-agile-modules` to `ZKNoxHQ/ETHDILITHIUM`)
+
+When opening the actual PR against `ZKNoxHQ/ETHDILITHIUM`, three minor repo-alignment changes will be applied cleanly:
+1. **Interface dependency**: replace OpenZeppelin's `import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";` with `ZKNoxHQ/ETHDILITHIUM`'s bundled `InterfaceVerifier/IVerifier.sol` (or an inline 1-function `IERC7913SignatureVerifier` interface) so `ETHDILITHIUM` adds zero new submodules.
+2. **Compiler pragma**: relax `pragma solidity ^0.8.30;` to `pragma solidity ^0.8.25;` matching `ETHDILITHIUM`'s existing compiler profile.
+3. **Test file split**: extract only the ML-DSA-44 tests and `MockRawReturnVerifier` out of `pq-agile-modules/test/unit/ERC7913Adapters.t.sol` into a dedicated `test/ERC7913MlDsa44Adapter.t.sol` (omitting `ERC7913SlhDsa128sAdapter` and `SLHDSAVerifier`).
 
 ---
 
 ## Test Coverage Included
 
-From `test/unit/ERC7913Adapters.t.sol` (all passing with `ffi = false`):
+Verified in `test/unit/ERC7913Adapters.t.sol` (all passing with `ffi = false`):
 - `test_constructors_revertOnZeroAddressOrNoCode`
 - `test_mlDsa44Adapter_validSignaturePassesThroughSignatureChecker` (verifies `f1600Helper.codehash` binding, two independent NIST ML-DSA-44 keypairs, direct `verify` and OpenZeppelin `SignatureChecker.isValidSignatureNow`)
 - `test_mlDsa44Adapter_rejectsWrongDigestFlippedBitWrongPkHash` (tests wrong digest, single-bit flips in `c~`/`z`/`h`, wrong `pkHash`, bit flip inside `expandedPk`, and off-by-one key/sig lengths)
 - `test_mlDsa44Adapter_catchesInnerBadPubKeyBlobRevert` (explicitly triggers `BadPubKeyBlob()` on `ZKNOX_dilithium` directly for corrupted header word and all-zero `21,216 B` blob, and verifies the adapter catches it and returns `0xffffffff`, plus out-of-range coefficient `>= q`)
 - `test_mlDsa44Adapter_neverRevertsOnMalformedInput` (256-run fuzz on arbitrary `(key, digest, sig)`)
 - `test_mlDsa44Adapter_neverRevertsOnMutatedCommittedBlob` (256-run fuzz mutating random bytes inside a valid `21,216 B` blob *with a matching `keccak256` commitment*, ensuring every run penetrates `ZKNOX_dilithium.verify` without reverting)
-- `test_adapters_catchRevertingAndMalformedReturnVerifiers` (reverts, empty returns, 4-byte unpadded returns, 31-byte returns, dirty trailing bits)
+- `test_mlDsa44Adapter_neverRevertsOnMutatedRawSig` (256-run fuzz mutating random bytes inside an exact-length `2,420 B` ML-DSA-44 signature against a valid committed `expandedPk`)
+- `test_adapters_catchRevertingAndMalformedReturnVerifiers` (inner custom-error revert, inner arithmetic div-by-zero panic, empty returndata, 4-byte unpadded magic, 31-byte truncated returndata, 64-byte returndata, 64 KB returnbomb, dirty trailing padding on `bytes4`, non-canonical bool `2`, `ATTEMPT_SSTORE` `STATICCALL` enforcement verifying `sstoreProbe == 0`, and exact canonical 32-byte success)
