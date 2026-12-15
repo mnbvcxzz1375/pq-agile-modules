@@ -2,7 +2,7 @@
 
 > **UNAUDITED / RESEARCH PROTOTYPE.** The reference implementation described below is an unaudited research prototype and must **not** be deployed to Ethereum mainnet or used to custody real assets.
 > **Target repository:** `OpenZeppelin/openzeppelin-community-contracts` (GitHub Issue)
-> **Status:** Ready to submit (insert final public repository URL where marked `<REPO_URL>`)
+> **Status:** Ready to submit
 
 ---
 
@@ -33,7 +33,7 @@ However, building **crypto-agile post-quantum hybrid accounts** on top of ERC-75
 
 ## Proposed Design (Validated Reference Prototype)
 
-We built and tested a full MIT-licensed reference implementation built directly on OpenZeppelin `v5.7.0` (`AccountERC7579Hooked`, `SignatureChecker`, `ERC7913P256Verifier`, `EIP712`, ERC-7201 storage): `<REPO_URL>`.
+We built and tested a full MIT-licensed reference implementation built directly on OpenZeppelin `v5.7.0` (`AccountERC7579Hooked`, `SignatureChecker`, `ERC7913P256Verifier`, `EIP712`, ERC-7201 storage): https://github.com/mnbvcxzz1375/pq-agile-modules.
 
 ### Core Architecture for `community-contracts`
 

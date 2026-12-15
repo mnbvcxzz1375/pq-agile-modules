@@ -1,7 +1,7 @@
 # Ethereum Magicians Post Draft — ERC-8286 Reference Implementation & Spec Observations
 
 > **Target venue:** Ethereum Magicians — ERC-8286 (*Modular Accounts for Frame Transactions*) discussion thread
-> **Status:** Ready to post (insert final public repository URL where marked `<REPO_URL>`)
+> **Status:** Ready to post
 
 ---
 
@@ -17,7 +17,7 @@ Hi everyone,
 
 We built and tested a clean-room, MIT-licensed reference implementation of **ERC-8286** (`executionRoute() == 0x01`, contract-dispatched) paired with a dual-target **Type 1 (`MODULE_TYPE_VALIDATOR`) + Type 11 (`MODULE_TYPE_FRAME_VALIDATOR`)** post-quantum hybrid validator (`HybridAgileValidator`), plus a Foundry EIP-8141 emulator (`MockFrameEnv`) and a 190-byte standalone Yul opcode adapter (`FrameEnvReal.yul`):
 
-- **Repository:** `<REPO_URL>` (`pq-agile-modules`, MIT, unaudited research prototype)
+- **Repository:** https://github.com/mnbvcxzz1375/pq-agile-modules (`pq-agile-modules`, MIT, unaudited research prototype)
 - **Pinned spec commits:**
   - EIP-8141: `ethereum/EIPs@2a8d5a46622e01fe04eb602965c33fdd1cc6d57f` (2026-12-11)
   - ERC-8286: `ethereum/ERCs@30bfdf9cd3c6c31eb180dded09c2e162a2c248e2` (2026-09-13)

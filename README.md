@@ -120,7 +120,7 @@ pq-agile-modules/
 ### Clone & Initialize Submodules
 
 ```bash
-git clone <repo-url> pq-agile-modules
+git clone https://github.com/mnbvcxzz1375/pq-agile-modules.git pq-agile-modules
 cd pq-agile-modules
 git submodule update --init --recursive
 ```
