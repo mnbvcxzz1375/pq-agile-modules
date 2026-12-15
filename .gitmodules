@@ -1,0 +1,15 @@
+[submodule "lib/forge-std"]
+	path = lib/forge-std
+	url = https://github.com/foundry-rs/forge-std.git
+[submodule "lib/openzeppelin-contracts"]
+	path = lib/openzeppelin-contracts
+	url = https://github.com/OpenZeppelin/openzeppelin-contracts.git
+[submodule "lib/ethdilithium"]
+	path = lib/ethdilithium
+	url = https://github.com/ZKNoxHQ/ETHDILITHIUM.git
+[submodule "lib/slhdsa-solidity"]
+	path = lib/slhdsa-solidity
+	url = https://github.com/skalenetwork/slhdsa-solidity.git
+[submodule "lib/account-abstraction"]
+	path = lib/account-abstraction
+	url = https://github.com/eth-infinitism/account-abstraction.git
