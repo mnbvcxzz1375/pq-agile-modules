@@ -181,6 +181,9 @@ interface IHybridAgileValidator {
     /// @dev Thrown when attempting to freeze a slot that is already `FROZEN`.
     error SlotAlreadyFrozen(uint8 slotIndex);
 
+    /// @dev Thrown when attempting to freeze a slot that is not `ACTIVE` (e.g. `UNCONFIRMED`).
+    error SlotNotActive(uint8 slotIndex, SlotStatus status);
+
     /// @dev Thrown when attempting to unfreeze a slot that is not `FROZEN`.
     error SlotNotFrozen(uint8 slotIndex);
 
@@ -190,7 +193,7 @@ interface IHybridAgileValidator {
     /// @dev Thrown when cancelling or executing a swap while no swap proposal is pending.
     error NoPendingSwap();
 
-    /// @dev Thrown when proposing a swap while an emergency swap remains `UNCONFIRMED` (S3).
+    /// @dev Thrown when proposing a swap or invoking an original-slot action while an emergency swap remains `UNCONFIRMED` (S3).
     error UnconfirmedSwapExists();
 
     /// @dev Thrown when confirming or reverting a swap while no unconfirmed swap exists.
@@ -198,6 +201,9 @@ interface IHybridAgileValidator {
 
     /// @dev Thrown when executing a timelocked swap or delay shortening before `executableAfter`.
     error TimelockNotExpired(uint64 executableAfter, uint64 currentTimestamp);
+
+    /// @dev Thrown when computing `block.timestamp + delay` exceeds `type(uint64).max`.
+    error TimelockOverflow(uint256 timestamp, uint64 delay);
 
     /// @dev Thrown when executing a timelock delay change while none is pending.
     error NoPendingDelayChange();
@@ -263,15 +269,20 @@ interface IHybridAgileValidator {
     // -------------------------------------------------------------------------
 
     /// @notice Immediately freezes a slot, halting all daily 4337/1271/8141 validations (S1).
-    /// @dev Authorized by `AuthKind.EMERGENCY`, `AuthKind.ALL_ORIGINAL`, or active-only self-call (`msg.sender == account`).
+    /// @dev Authorized by `AuthKind.EMERGENCY` (raw emergency signature bytes), `AuthKind.ALL_ORIGINAL`
+    ///      (`abi.encode(bytes[] sigsPerSlot)` across all current slots, disallowed if an unconfirmed swap exists),
+    ///      or active-only self-call (`msg.sender == account` with empty `signatures` and `AuthKind.ALL_ORIGINAL`).
     function freeze(address account, uint8 slotIndex, AuthKind auth, bytes calldata signatures) external;
 
     /// @notice Immediately unfreezes a frozen slot.
-    /// @dev Authorized strictly by all original slots including frozen slots (S5); emergency key and self-call rejected.
+    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all original slots including frozen slots (S5);
+    ///      emergency key and self-call rejected. Disallowed while an unconfirmed swap exists.
     function unfreeze(address account, uint8 slotIndex, bytes calldata signatures) external;
 
     /// @notice Proposes a timelocked replacement of `slotIndex` with `newSlot`, validating S2/S6/uniqueness upfront.
-    /// @dev Authorized by `AuthKind.EMERGENCY`, `AuthKind.ALL_ORIGINAL`, or active-only self-call.
+    /// @dev Authorized by `AuthKind.EMERGENCY` (raw emergency signature bytes), `AuthKind.ALL_ORIGINAL`
+    ///      (`abi.encode(bytes[] sigsPerSlot)` across all current slots), or active-only self-call
+    ///      (`msg.sender == account` with empty `signatures` and `AuthKind.ALL_ORIGINAL`).
     ///      Blocked while a swap is pending or unconfirmed (S3).
     function proposeSwap(
         address account,
@@ -282,7 +293,8 @@ interface IHybridAgileValidator {
     ) external;
 
     /// @notice Cancels the currently pending swap proposal.
-    /// @dev Authorized strictly by all original slots including frozen slots (S5); emergency key and self-call rejected.
+    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all original slots including frozen slots (S5);
+    ///      emergency key and self-call rejected. Disallowed while an unconfirmed swap exists.
     function cancelSwap(address account, bytes calldata signatures) external;
 
     /// @notice Permissionlessly executes the pending swap proposal once `block.timestamp >= executableAfter` (S4).
@@ -290,15 +302,18 @@ interface IHybridAgileValidator {
     function executeSwap(address account) external;
 
     /// @notice Confirms an `UNCONFIRMED` emergency swap, activating the new slot and latching S6 if no ECC remains.
-    /// @dev Authorized by all current slots (including the newly installed unconfirmed slot).
+    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all current slots (including the newly
+    ///      installed `UNCONFIRMED` slot and any `FROZEN` remaining slots); self-call rejected.
     function confirmSwap(address account, bytes calldata signatures) external;
 
     /// @notice Rolls back an `UNCONFIRMED` emergency swap to its `previousSlot` and increments `policyEpoch`.
-    /// @dev Authorized by all remaining original slots (including frozen ones) plus the replaced `previousSlot`.
+    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all remaining original slots (including frozen
+    ///      ones) plus the replaced `previousSlot` at `unconfirmed.slotIndex`; self-call rejected.
     function revertSwap(address account, bytes calldata signatures) external;
 
     /// @notice Immediately rotates the dedicated SLH-DSA emergency key.
-    /// @dev Authorized by all original slots (including frozen slots) or active-only self-call.
+    /// @dev Authorized by `abi.encode(bytes[] sigsPerSlot)` from all original slots (including frozen slots)
+    ///      or active-only self-call (`msg.sender == account` with empty `signatures`).
     function rotateEmergencyKey(
         address account,
         bytes calldata newEmergencySigner,
@@ -307,7 +322,10 @@ interface IHybridAgileValidator {
     ) external;
 
     /// @notice Updates the swap timelock delay (`>= 1 hours`).
-    /// @dev Lengthening applies immediately; shortening queues a `PendingDelayChange` waiting the current delay.
+    /// @dev Authorized by `abi.encode(bytes[] sigsPerSlot)` from all original slots (including frozen slots)
+    ///      or active-only self-call (`msg.sender == account` with empty `signatures`).
+    ///      Lengthening applies immediately (clearing any pending shortening); shortening queues a `PendingDelayChange`
+    ///      waiting the currently active delay.
     function setTimelockDelay(address account, uint64 newDelay, bytes calldata signatures) external;
 
     /// @notice Permissionlessly applies a queued timelock shortening once `block.timestamp >= executableAfter`.

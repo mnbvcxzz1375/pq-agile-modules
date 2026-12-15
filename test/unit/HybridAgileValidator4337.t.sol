@@ -939,44 +939,7 @@ contract HybridAgileValidator4337Test is Test {
         }
     }
 
-    function test_stubs_validateFrameReturnsZeroAndControlPlaneNotImplemented() public {
+    function test_stub_validateFrameReturnsZero() public view {
         assertEq(validator.validateFrame(""), FrameConstants.APPROVE_NONE);
-
-        IHybridAgileValidator.SlotConfig memory sampleSlot = IHybridAgileValidator.SlotConfig({
-            signer: abi.encodePacked(eccSigner),
-            frameVerifier: address(0),
-            frameKey: bytes32(0),
-            family: IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC
-        });
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.freeze(accountA, 0, IHybridAgileValidator.AuthKind.EMERGENCY, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.unfreeze(accountA, 0, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.proposeSwap(accountA, 0, sampleSlot, IHybridAgileValidator.AuthKind.EMERGENCY, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.cancelSwap(accountA, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.executeSwap(accountA);
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.confirmSwap(accountA, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.revertSwap(accountA, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.rotateEmergencyKey(accountA, "", IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.setTimelockDelay(accountA, 48 hours, "");
-
-        vm.expectRevert(HybridAgileValidator.NotImplemented.selector);
-        validator.executeTimelockDelay(accountA);
     }
 }
