@@ -39,7 +39,25 @@ SLHDSA_PK_LEN = 32
 SLHDSA_SIG_LEN = 7856
 
 MLDSA_KEY_NAMES = ["mldsaKey1", "mldsaKey2"]
-SLHDSA_KEY_NAMES = ["emergency1", "emergency2", "slotHashPQ"]
+SLHDSA_KEY_NAMES = ["emergency1", "emergency2", "slotHashPQ", "attackerSlh"]
+
+# Deterministic Scenario 1-5 deployment & UserOp constants (shared verbatim with Scenarios4337.t.sol).
+SCENARIO_CHAIN_ID = 31337
+FIXED_DEPLOYER = bytes.fromhex("1111111111111111111111111111111111111111")
+DAPP_SENDER = bytes.fromhex("2222222222222222222222222222222222222222")
+ZERO_ADDRESS = b"\x00" * 20
+ZERO_BYTES32 = b"\x00" * 32
+
+# PackedUserOperation gas parameters (high verificationGasLimit for real ML-DSA-44 + SLH-DSA-128s).
+USEROP_VERIFICATION_GAS_LIMIT = 8_000_000
+USEROP_CALL_GAS_LIMIT = 500_000
+USEROP_PRE_VERIFICATION_GAS = 100_000
+USEROP_MAX_PRIORITY_FEE_PER_GAS = 1_000_000_000  # 1 gwei
+USEROP_MAX_FEE_PER_GAS = 1_000_000_000  # 1 gwei
+
+# AlgoFamily enum values matching IHybridAgileValidator.sol.
+ALGO_FAMILY_LATTICE_MLDSA = 2
+ALGO_FAMILY_HASH_SLHDSA = 5
 
 
 def _bitrev8(k: int) -> int:
@@ -185,6 +203,9 @@ if (input.op === "keccak256_batch") {
 
   const mldsaVectors = {};
   for (const req of input.mldsaRequests) {
+    if (Object.prototype.hasOwnProperty.call(mldsaVectors, req.name)) {
+      throw new Error(`Duplicate ML-DSA vector name: ${req.name}`);
+    }
     const kp = mldsaKeys[req.key];
     if (!kp) throw new Error(`Unknown ML-DSA key: ${req.key}`);
     const digest = Buffer.from(req.digestHex, "hex");
@@ -213,6 +234,9 @@ if (input.op === "keccak256_batch") {
 
   const slhVectors = {};
   for (const req of input.slhRequests) {
+    if (Object.prototype.hasOwnProperty.call(slhVectors, req.name)) {
+      throw new Error(`Duplicate SLH-DSA vector name: ${req.name}`);
+    }
     const kp = slhKeys[req.key];
     if (!kp) throw new Error(`Unknown SLH-DSA key: ${req.key}`);
     const digest = Buffer.from(req.digestHex, "hex");
@@ -279,6 +303,66 @@ def keccak256_batch(items: Dict[str, bytes]) -> Dict[str, bytes]:
     return {k: bytes.fromhex(v) for k, v in res.items()}
 
 
+def _abi_uint(value: int) -> bytes:
+    if value < 0 or value >= (1 << 256):
+        raise ValueError(f"uint256 out of range: {value}")
+    return value.to_bytes(32, "big")
+
+
+def _abi_address(addr: bytes) -> bytes:
+    if len(addr) != 20:
+        raise ValueError(f"Expected 20-byte address, got {len(addr)}")
+    return (b"\x00" * 12) + addr
+
+
+def _rlp_encode_uint(n: int) -> bytes:
+    if n < 0:
+        raise ValueError(f"RLP uint cannot be negative: {n}")
+    if n == 0:
+        return b"\x80"
+    if n < 0x80:
+        return bytes([n])
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 + len(raw)]) + raw
+
+
+def _rlp_create_input(deployer: bytes, nonce: int) -> bytes:
+    if len(deployer) != 20:
+        raise ValueError(f"Expected 20-byte deployer, got {len(deployer)}")
+    payload = b"\x94" + deployer + _rlp_encode_uint(nonce)
+    if len(payload) >= 56:
+        raise ValueError("Unexpectedly long CREATE RLP payload")
+    return bytes([0xC0 + len(payload)]) + payload
+
+
+def _encode_erc7579_execute_set_value(
+    execute_sel: bytes, set_value_sel: bytes, mock_target: bytes, new_value: int
+) -> bytes:
+    """ABI-encode `account.execute(bytes32(0), abi.encodePacked(mockTarget, uint256(0), setValue(newValue)))`."""
+    inner_call = set_value_sel + _abi_uint(new_value)
+    exec_calldata = mock_target + _abi_uint(0) + inner_call
+    padded_len = ((len(exec_calldata) + 31) // 32) * 32
+    padded_exec = exec_calldata + (b"\x00" * (padded_len - len(exec_calldata)))
+    return (
+        execute_sel
+        + ZERO_BYTES32  # mode = CALLTYPE_SINGLE (0x00) | EXECTYPE_DEFAULT (0x00)
+        + _abi_uint(64)  # offset to executionCalldata
+        + _abi_uint(len(exec_calldata))
+        + padded_exec
+    )
+
+
+def _validate_unique_request_names(
+    reqs: List[dict], label: str, existing: set[str] | None = None
+) -> None:
+    seen = set(existing) if existing is not None else set()
+    for req in reqs:
+        name = req["name"]
+        if name in seen:
+            raise ValueError(f"Duplicate {label} vector name: {name}")
+        seen.add(name)
+
+
 def unit_requests(unit_digests: Dict[str, bytes]) -> Tuple[List[dict], List[dict]]:
     """Build unit-test signing requests for all keys over unit_digest_1 and unit_digest_2."""
     d1 = unit_digests["unit_digest_1"].hex()
@@ -303,19 +387,350 @@ def unit_requests(unit_digests: Dict[str, bytes]) -> Tuple[List[dict], List[dict
 
 def scenario_requests(
     mldsa_keys: Dict[str, dict], slh_keys: Dict[str, dict]
-) -> Tuple[List[dict], List[dict]]:
-    """Extension hook for Task 8 deterministic Scenario 1-5 EIP-712 digests.
+) -> Tuple[List[dict], List[dict], Dict[str, str]]:
+    """Build deterministic Scenario 1-5 EIP-712 UserOpAuth, ERC1271Auth, and ControlAction
+    signing requests for `test/integration/Scenarios4337.t.sol` on chainId = 31337.
 
-    Args:
-        mldsa_keys: Mapping of key name -> {"rawPk": bytes, "expandedPk": bytes, "pkHash": bytes}.
-        slh_keys: Mapping of key name -> {"pk": bytes}.
-
-    Returns:
-        Tuple of (mldsa_requests, slh_requests), each a list of dicts:
-        {"name": "<vector_name>", "key": "<key_name>", "digestHex": "<64-hex-chars>"}.
+    Deterministic `CREATE` deployment table from `FIXED_DEPLOYER` (`0x1111...1111`):
+      nonce 0: EntryPoint (v0.9)
+      nonce 1: MockFrameEnv
+      nonce 2: HybridAgileValidator
+      nonce 3: ReferenceFrameAccount
+      nonce 4: ERC7913MlDsa44Adapter
+      nonce 5: ERC7913SlhDsa128sAdapter
+      nonce 6: MockTarget
     """
-    _ = (mldsa_keys, slh_keys)
-    return [], []
+    # Pass 1: CREATE addresses, EIP-712 typehashes, domain labels, selectors, constants.
+    b1 = keccak256_batch(
+        {
+            "create_0": _rlp_create_input(FIXED_DEPLOYER, 0),
+            "create_1": _rlp_create_input(FIXED_DEPLOYER, 1),
+            "create_2": _rlp_create_input(FIXED_DEPLOYER, 2),
+            "create_3": _rlp_create_input(FIXED_DEPLOYER, 3),
+            "create_4": _rlp_create_input(FIXED_DEPLOYER, 4),
+            "create_5": _rlp_create_input(FIXED_DEPLOYER, 5),
+            "create_6": _rlp_create_input(FIXED_DEPLOYER, 6),
+            "eip712_domain_typehash": (
+                b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+            ),
+            "ep_name": b"ERC4337",
+            "ep_version": b"1",
+            "val_name": b"HybridAgileValidator",
+            "val_version": b"1",
+            "packed_userop_typehash": (
+                b"PackedUserOperation(address sender,uint256 nonce,bytes initCode,bytes callData,"
+                b"bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData)"
+            ),
+            "userop_auth_typehash": b"UserOpAuth(address account,uint64 policyEpoch,bytes32 userOpHash)",
+            "erc1271_auth_typehash": b"ERC1271Auth(address account,uint64 policyEpoch,address sender,bytes32 hash)",
+            "control_action_typehash": (
+                b"ControlAction(address account,uint64 policyEpoch,uint64 controlNonce,bytes32 actionHash)"
+            ),
+            "action_freeze_typehash": b"Freeze(uint8 slotIndex)",
+            "action_unfreeze_typehash": b"Unfreeze(uint8 slotIndex)",
+            "action_propose_swap_typehash": (
+                b"ProposeSwap(uint8 slotIndex,bytes32 signerHash,address frameVerifier,bytes32 frameKey,uint8 family)"
+            ),
+            "action_cancel_swap_typehash": b"CancelSwap()",
+            "action_confirm_swap_typehash": b"ConfirmSwap()",
+            "action_revert_swap_typehash": b"RevertSwap()",
+            "action_rotate_emerg_typehash": b"RotateEmergencyKey(bytes32 signerHash,uint8 family)",
+            "sel_execute": b"execute(bytes32,bytes)",
+            "sel_set_value": b"setValue(uint256)",
+            "empty_bytes": b"",
+            "erc1271_msg_hash": b"pq-agile-scenario1-erc1271-order",
+        }
+    )
+
+    addr_entry_point = b1["create_0"][12:]
+    addr_frame_env = b1["create_1"][12:]
+    addr_validator = b1["create_2"][12:]
+    addr_account = b1["create_3"][12:]
+    addr_mldsa_adapter = b1["create_4"][12:]
+    addr_slhdsa_adapter = b1["create_5"][12:]
+    addr_mock_target = b1["create_6"][12:]
+
+    addr_table = {
+        "deployer": "0x" + FIXED_DEPLOYER.hex(),
+        "entryPoint": "0x" + addr_entry_point.hex(),
+        "frameEnv": "0x" + addr_frame_env.hex(),
+        "validator": "0x" + addr_validator.hex(),
+        "account": "0x" + addr_account.hex(),
+        "mlDsaAdapter": "0x" + addr_mldsa_adapter.hex(),
+        "slhDsaAdapter": "0x" + addr_slhdsa_adapter.hex(),
+        "mockTarget": "0x" + addr_mock_target.hex(),
+    }
+
+    # ERC-7913 signer bytes for swap targets and rotated emergency key.
+    slh_slot_signer = addr_slhdsa_adapter + slh_keys["slotHashPQ"]["pk"]
+    attacker_slh_signer = addr_slhdsa_adapter + slh_keys["attackerSlh"]["pk"]
+    attacker_mldsa2_signer = addr_mldsa_adapter + mldsa_keys["mldsaKey2"]["pkHash"]
+    emerg2_signer = addr_slhdsa_adapter + slh_keys["emergency2"]["pk"]
+
+    execute_sel = b1["sel_execute"][:4]
+    set_value_sel = b1["sel_set_value"][:4]
+
+    # UserOp calldatas for Scenarios 1, 2, 3, 5.
+    userop_specs = {
+        "s1_attacker": (0, 0, 999),  # (policyEpoch, seq, targetValue)
+        "s1_postswap": (1, 0, 101),
+        "s2_normal": (0, 0, 202),
+        "s3_attacker": (1, 0, 999),
+        "s3_normal": (2, 0, 303),
+        "s5_post_qday": (1, 0, 505),
+    }
+    userop_calldatas = {
+        name: _encode_erc7579_execute_set_value(execute_sel, set_value_sel, addr_mock_target, val)
+        for name, (_, _, val) in userop_specs.items()
+    }
+
+    # Pass 2: Domain separators, signer hashes, calldata hashes, simple action hashes.
+    b2_in: Dict[str, bytes] = {
+        "ep_domain": (
+            b1["eip712_domain_typehash"]
+            + b1["ep_name"]
+            + b1["ep_version"]
+            + _abi_uint(SCENARIO_CHAIN_ID)
+            + _abi_address(addr_entry_point)
+        ),
+        "val_domain": (
+            b1["eip712_domain_typehash"]
+            + b1["val_name"]
+            + b1["val_version"]
+            + _abi_uint(SCENARIO_CHAIN_ID)
+            + _abi_address(addr_validator)
+        ),
+        "signer_hash_slh_slot": slh_slot_signer,
+        "signer_hash_attacker_slh": attacker_slh_signer,
+        "signer_hash_attacker_mldsa2": attacker_mldsa2_signer,
+        "signer_hash_emerg2": emerg2_signer,
+        "action_freeze_1": b1["action_freeze_typehash"] + _abi_uint(1),
+        "action_unfreeze_1": b1["action_unfreeze_typehash"] + _abi_uint(1),
+        "action_cancel_swap": b1["action_cancel_swap_typehash"],
+        "action_confirm_swap": b1["action_confirm_swap_typehash"],
+        "action_revert_swap": b1["action_revert_swap_typehash"],
+    }
+    for name, cd in userop_calldatas.items():
+        b2_in[f"cd_hash_{name}"] = cd
+    b2 = keccak256_batch(b2_in)
+
+    # Pass 3: Action hashes that depend on signer hashes + PackedUserOperation struct hashes + ERC-1271 struct hashes.
+    account_gas_limits = _abi_uint((USEROP_VERIFICATION_GAS_LIMIT << 128) | USEROP_CALL_GAS_LIMIT)
+    gas_fees = _abi_uint((USEROP_MAX_PRIORITY_FEE_PER_GAS << 128) | USEROP_MAX_FEE_PER_GAS)
+    validator_nonce_prefix = int.from_bytes(addr_validator, "big") << 96
+
+    b3_in: Dict[str, bytes] = {
+        "action_propose_slot1_slh": (
+            b1["action_propose_swap_typehash"]
+            + _abi_uint(1)
+            + b2["signer_hash_slh_slot"]
+            + _abi_address(ZERO_ADDRESS)
+            + ZERO_BYTES32
+            + _abi_uint(ALGO_FAMILY_HASH_SLHDSA)
+        ),
+        "action_propose_slot1_attacker_slh": (
+            b1["action_propose_swap_typehash"]
+            + _abi_uint(1)
+            + b2["signer_hash_attacker_slh"]
+            + _abi_address(ZERO_ADDRESS)
+            + ZERO_BYTES32
+            + _abi_uint(ALGO_FAMILY_HASH_SLHDSA)
+        ),
+        "action_propose_slot0_attacker_mldsa2": (
+            b1["action_propose_swap_typehash"]
+            + _abi_uint(0)
+            + b2["signer_hash_attacker_mldsa2"]
+            + _abi_address(ZERO_ADDRESS)
+            + ZERO_BYTES32
+            + _abi_uint(ALGO_FAMILY_LATTICE_MLDSA)
+        ),
+        "action_propose_slot0_slh": (
+            b1["action_propose_swap_typehash"]
+            + _abi_uint(0)
+            + b2["signer_hash_slh_slot"]
+            + _abi_address(ZERO_ADDRESS)
+            + ZERO_BYTES32
+            + _abi_uint(ALGO_FAMILY_HASH_SLHDSA)
+        ),
+        "action_rotate_emerg2": (
+            b1["action_rotate_emerg_typehash"]
+            + b2["signer_hash_emerg2"]
+            + _abi_uint(ALGO_FAMILY_HASH_SLHDSA)
+        ),
+        "erc1271_struct_epoch0": (
+            b1["erc1271_auth_typehash"]
+            + _abi_address(addr_account)
+            + _abi_uint(0)
+            + _abi_address(DAPP_SENDER)
+            + b1["erc1271_msg_hash"]
+        ),
+        "erc1271_struct_epoch1": (
+            b1["erc1271_auth_typehash"]
+            + _abi_address(addr_account)
+            + _abi_uint(1)
+            + _abi_address(DAPP_SENDER)
+            + b1["erc1271_msg_hash"]
+        ),
+    }
+    for name, (_, seq, _) in userop_specs.items():
+        nonce = validator_nonce_prefix | seq
+        b3_in[f"uo_struct_{name}"] = (
+            b1["packed_userop_typehash"]
+            + _abi_address(addr_account)
+            + _abi_uint(nonce)
+            + b1["empty_bytes"]
+            + b2[f"cd_hash_{name}"]
+            + account_gas_limits
+            + _abi_uint(USEROP_PRE_VERIFICATION_GAS)
+            + gas_fees
+            + b1["empty_bytes"]
+        )
+    b3 = keccak256_batch(b3_in)
+
+    # Collect all action hashes into one lookup dict.
+    action_hashes = {
+        "freeze_1": b2["action_freeze_1"],
+        "unfreeze_1": b2["action_unfreeze_1"],
+        "cancel_swap": b2["action_cancel_swap"],
+        "confirm_swap": b2["action_confirm_swap"],
+        "revert_swap": b2["action_revert_swap"],
+        "propose_slot1_slh": b3["action_propose_slot1_slh"],
+        "propose_slot1_attacker_slh": b3["action_propose_slot1_attacker_slh"],
+        "propose_slot0_attacker_mldsa2": b3["action_propose_slot0_attacker_mldsa2"],
+        "propose_slot0_slh": b3["action_propose_slot0_slh"],
+        "rotate_emerg2": b3["action_rotate_emerg2"],
+    }
+
+    # Control-plane digests to sign: (vector_name, algo, key_name, policy_epoch, control_nonce, action_key).
+    control_specs = [
+        # Scenario 1: lattice compromised -> freeze(1), proposeSwap(1, slhDsaSlot), execute, confirmSwap
+        ("s1_freeze1_emerg1", "slh", "emergency1", 0, 0, "freeze_1"),
+        ("s1_propose_slot1_slh_emerg1", "slh", "emergency1", 0, 1, "propose_slot1_slh"),
+        ("s1_confirm_slotHashPQ", "slh", "slotHashPQ", 1, 2, "confirm_swap"),
+        # Scenario 2: stolen emergency key -> attacker freezes & proposes, owner cancels, unfreezes, rotates
+        ("s2_freeze1_emerg1", "slh", "emergency1", 0, 0, "freeze_1"),
+        ("s2_propose_attacker_emerg1", "slh", "emergency1", 0, 1, "propose_slot1_attacker_slh"),
+        ("s2_cancel_mldsa1", "mldsa", "mldsaKey1", 0, 2, "cancel_swap"),
+        ("s2_unfreeze1_mldsa1", "mldsa", "mldsaKey1", 0, 3, "unfreeze_1"),
+        ("s2_rotate_emerg2_mldsa1", "mldsa", "mldsaKey1", 0, 4, "rotate_emerg2"),
+        ("s2_old_emerg1_freeze_rejected", "slh", "emergency1", 0, 5, "freeze_1"),
+        # Scenario 3: stolen emergency key + missed timelock -> execute, 2nd propose blocked (S3), revert, rotate
+        ("s3_propose_attacker_emerg1", "slh", "emergency1", 0, 0, "propose_slot1_attacker_slh"),
+        ("s3_second_propose_emerg1", "slh", "emergency1", 1, 1, "propose_slot0_attacker_mldsa2"),
+        ("s3_revert_mldsa1", "mldsa", "mldsaKey1", 1, 1, "revert_swap"),
+        ("s3_rotate_emerg2_mldsa1", "mldsa", "mldsaKey1", 2, 2, "rotate_emerg2"),
+        # Scenario 4: compromised lattice attacker cannot cancel or unfreeze legitimate swap (S5)
+        ("s4_freeze1_emerg1", "slh", "emergency1", 0, 0, "freeze_1"),
+        ("s4_propose_slot1_slh_emerg1", "slh", "emergency1", 0, 1, "propose_slot1_slh"),
+        ("s4_attacker_cancel_mldsa1", "mldsa", "mldsaKey1", 0, 2, "cancel_swap"),
+        ("s4_attacker_unfreeze_mldsa1", "mldsa", "mldsaKey1", 0, 2, "unfreeze_1"),
+        # Scenario 5: Q-Day retire classical -> owner proposes swapping slot 0 ECDSA -> SLH-DSA
+        ("s5_propose_retire_ecc_mldsa1", "mldsa", "mldsaKey1", 0, 0, "propose_slot0_slh"),
+    ]
+
+    # Pass 4: EntryPoint userOpHashes, ControlAction struct hashes, final ERC-1271 digests.
+    b4_in: Dict[str, bytes] = {
+        "erc1271_digest_epoch0": b"\x19\x01" + b2["val_domain"] + b3["erc1271_struct_epoch0"],
+        "erc1271_digest_epoch1": b"\x19\x01" + b2["val_domain"] + b3["erc1271_struct_epoch1"],
+    }
+    for name in userop_specs:
+        b4_in[f"uo_hash_{name}"] = b"\x19\x01" + b2["ep_domain"] + b3[f"uo_struct_{name}"]
+    for vec_name, _, _, epoch, nonce, action_key in control_specs:
+        b4_in[f"ctrl_struct_{vec_name}"] = (
+            b1["control_action_typehash"]
+            + _abi_address(addr_account)
+            + _abi_uint(epoch)
+            + _abi_uint(nonce)
+            + action_hashes[action_key]
+        )
+    b4 = keccak256_batch(b4_in)
+
+    # Pass 5: UserOpAuth struct hashes and final ControlAction EIP-712 digests.
+    b5_in: Dict[str, bytes] = {}
+    for name, (epoch, _, _) in userop_specs.items():
+        b5_in[f"uo_auth_struct_{name}"] = (
+            b1["userop_auth_typehash"]
+            + _abi_address(addr_account)
+            + _abi_uint(epoch)
+            + b4[f"uo_hash_{name}"]
+        )
+    for vec_name, _, _, _, _, _ in control_specs:
+        b5_in[f"ctrl_digest_{vec_name}"] = b"\x19\x01" + b2["val_domain"] + b4[f"ctrl_struct_{vec_name}"]
+    b5 = keccak256_batch(b5_in)
+
+    # Pass 6: Final UserOpAuth EIP-712 digests.
+    b6 = keccak256_batch(
+        {
+            f"uo_digest_{name}": b"\x19\x01" + b2["val_domain"] + b5[f"uo_auth_struct_{name}"]
+            for name in userop_specs
+        }
+    )
+
+    mldsa_reqs: List[dict] = [
+        {
+            "name": "s1_erc1271_epoch0_mldsa1",
+            "key": "mldsaKey1",
+            "digestHex": b4["erc1271_digest_epoch0"].hex(),
+        },
+        {
+            "name": "s1_op_attacker_mldsa1",
+            "key": "mldsaKey1",
+            "digestHex": b6["uo_digest_s1_attacker"].hex(),
+        },
+        {
+            "name": "s2_op_normal_mldsa1",
+            "key": "mldsaKey1",
+            "digestHex": b6["uo_digest_s2_normal"].hex(),
+        },
+        {
+            "name": "s3_op_normal_mldsa1",
+            "key": "mldsaKey1",
+            "digestHex": b6["uo_digest_s3_normal"].hex(),
+        },
+        {
+            "name": "s5_op_post_qday_mldsa1",
+            "key": "mldsaKey1",
+            "digestHex": b6["uo_digest_s5_post_qday"].hex(),
+        },
+    ]
+
+    slh_reqs: List[dict] = [
+        {
+            "name": "s1_erc1271_epoch1_slotHashPQ",
+            "key": "slotHashPQ",
+            "digestHex": b4["erc1271_digest_epoch1"].hex(),
+        },
+        {
+            "name": "s1_op_postswap_slotHashPQ",
+            "key": "slotHashPQ",
+            "digestHex": b6["uo_digest_s1_postswap"].hex(),
+        },
+        {
+            "name": "s3_op_attacker_slh",
+            "key": "attackerSlh",
+            "digestHex": b6["uo_digest_s3_attacker"].hex(),
+        },
+        {
+            "name": "s5_op_post_qday_slotHashPQ",
+            "key": "slotHashPQ",
+            "digestHex": b6["uo_digest_s5_post_qday"].hex(),
+        },
+    ]
+
+    for vec_name, algo, key_name, _, _, _ in control_specs:
+        req = {
+            "name": vec_name,
+            "key": key_name,
+            "digestHex": b5[f"ctrl_digest_{vec_name}"].hex(),
+        }
+        if algo == "mldsa":
+            mldsa_reqs.append(req)
+        elif algo == "slh":
+            slh_reqs.append(req)
+        else:
+            raise ValueError(f"Unknown algo: {algo}")
+
+    return mldsa_reqs, slh_reqs, addr_table
 
 
 def main() -> int:
@@ -333,6 +748,9 @@ def main() -> int:
 
     # First pass: derive public keys + sign unit requests.
     mldsa_reqs, slh_reqs = unit_requests(unit_digests)
+    _validate_unique_request_names(mldsa_reqs, "ML-DSA unit")
+    _validate_unique_request_names(slh_reqs, "SLH-DSA unit")
+
     first_pass = _run_node(
         {
             "op": "sign_all",
@@ -363,10 +781,13 @@ def main() -> int:
         for name in SLHDSA_KEY_NAMES
     }
 
-    # Optional second pass: Scenario 1-5 requests (added in Task 8 using pkHash / pk).
-    extra_mldsa_reqs, extra_slh_reqs = scenario_requests(mldsa_key_info, slh_key_info)
+    # Second pass: Scenario 1-5 deterministic EIP-712 requests.
+    extra_mldsa_reqs, extra_slh_reqs, addr_table = scenario_requests(mldsa_key_info, slh_key_info)
     all_mldsa_vectors = dict(first_pass["mldsaVectors"])
     all_slh_vectors = dict(first_pass["slhVectors"])
+    _validate_unique_request_names(extra_mldsa_reqs, "ML-DSA scenario", existing=set(all_mldsa_vectors))
+    _validate_unique_request_names(extra_slh_reqs, "SLH-DSA scenario", existing=set(all_slh_vectors))
+
     if extra_mldsa_reqs or extra_slh_reqs:
         second_pass = _run_node(
             {
@@ -438,6 +859,9 @@ def main() -> int:
     mldsa_path.write_text(json.dumps(mldsa_json, indent=2) + "\n", encoding="utf-8")
     slh_path.write_text(json.dumps(slh_json, indent=2) + "\n", encoding="utf-8")
 
+    print("Deterministic CREATE address table (chainId=31337):")
+    for label, addr in addr_table.items():
+        print(f"  {label}: {addr}")
     print(
         f"Generated {mldsa_path.relative_to(ROOT)}: "
         f"{len(mldsa_json['keys'])} keys, {len(mldsa_json['vectors'])} vectors"
