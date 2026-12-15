@@ -57,14 +57,18 @@ contract ERC7913MlDsa44Adapter is IERC7913SignatureVerifier {
         }
 
         bytes calldata rawSig = signature[EXPANDED_PK_LEN:];
-        (bool ok, bytes memory result) =
-            DILITHIUM_VERIFIER.staticcall(abi.encodeCall(IERC7913SignatureVerifier.verify, (expandedPk, hash, rawSig)));
+        bytes memory callData = abi.encodeCall(IERC7913SignatureVerifier.verify, (expandedPk, hash, rawSig));
+        address verifier = DILITHIUM_VERIFIER;
+        bool ok;
+        bytes32 word;
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), verifier, add(callData, 32), mload(callData), 0x00, 0x20)
+            ok := and(ok, eq(returndatasize(), 32))
+            word := mload(0x00)
+        }
 
-        // Decode as bytes32 (never reverts for length == 32) and require exact canonical bytes4 encoding.
-        if (
-            ok && result.length == 32
-                && abi.decode(result, (bytes32)) == bytes32(IERC7913SignatureVerifier.verify.selector)
-        ) {
+        // Require exact 32-byte canonical bytes4 encoding with zero trailing padding (S9).
+        if (ok && word == bytes32(IERC7913SignatureVerifier.verify.selector)) {
             return IERC7913SignatureVerifier.verify.selector;
         }
 

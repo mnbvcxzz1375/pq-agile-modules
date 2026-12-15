@@ -66,9 +66,9 @@ interface IHybridAgileValidator {
 
     /// @notice ABI-encoded payload passed to `onInstall(bytes)` on initial installation for an account.
     /// @param slots Initial required slot set (2..4 slots, >= 2 assumption classes, >= 1 PQ class).
-    /// @param emergencySigner ERC-7913 signer for the dedicated SLH-DSA-SHA2-128s emergency key.
+    /// @param emergencySigner ERC-7913 signer for the dedicated SLH-DSA-SHA2-128s emergency key (must differ from all slots).
     /// @param emergencyFamily Must be `AlgoFamily.HASH_SLHDSA`.
-    /// @param timelockDelay Swap timelock delay in seconds (`0` defaults to `48 hours`; non-zero must be `>= 1 hours`).
+    /// @param timelockDelay Swap timelock delay in seconds (`0` defaults to `48 hours`; non-zero must be in `[1 hours, 30 days]`).
     struct InitConfig {
         SlotConfig[] slots;
         bytes emergencySigner;
@@ -103,7 +103,8 @@ interface IHybridAgileValidator {
     /// @notice Read-only snapshot of an account's validator policy and control-plane state.
     struct PolicyView {
         uint64 policyEpoch;
-        uint64 controlNonce;
+        uint64 ownerNonce;
+        uint64 emergencyNonce;
         uint64 timelockDelay;
         bool classicalRetired;
         uint8 installCount;
@@ -131,11 +132,17 @@ interface IHybridAgileValidator {
     /// @dev Thrown when the leading 20-byte EOA or ERC-7913 verifier address in a signer is `address(0)`.
     error ZeroSignerAddress();
 
+    /// @dev Thrown when a 20-byte EOA (codeless address) is configured for a post-quantum slot or emergency key.
+    error PostQuantumEOASignerNotAllowed();
+
     /// @dev Thrown when only one of `(frameVerifier, frameKey)` is populated (half-configured 8141 slot).
     error MalformedFrameConfig(address frameVerifier, bytes32 frameKey);
 
     /// @dev Thrown when the emergency key family is not `AlgoFamily.HASH_SLHDSA`.
     error InvalidEmergencyFamily(AlgoFamily family);
+
+    /// @dev Thrown when `emergencySigner` matches the signer of required slot `slotIndex`.
+    error EmergencySignerMatchesSlot(uint8 slotIndex);
 
     /// @dev Thrown when two slots share identical ERC-7913 signer bytes.
     error DuplicateSigner(uint8 firstIndex, uint8 secondIndex);
@@ -153,6 +160,9 @@ interface IHybridAgileValidator {
     /// @dev Thrown when a timelock delay is below `MIN_TIMELOCK_DELAY (1 hours)`.
     error TimelockDelayTooShort(uint64 delay, uint64 minDelay);
 
+    /// @dev Thrown when a timelock delay exceeds `MAX_TIMELOCK_DELAY (30 days)`.
+    error TimelockDelayTooLong(uint64 delay, uint64 maxDelay);
+
     // -------------------------------------------------------------------------
     // Lifecycle & Control-Plane Errors
     // -------------------------------------------------------------------------
@@ -163,7 +173,7 @@ interface IHybridAgileValidator {
     /// @dev Thrown when first-time `onInstall` is called with empty initialization data.
     error EmptyInstallData();
 
-    /// @dev Thrown when `onInstall` is called with non-empty data for an already initialized account.
+    /// @dev Thrown when `onInstall` is called with non-empty data for an already initialized account or exceeds 2 module references.
     error AlreadyInitialized(address account);
 
     /// @dev Thrown when an operation targets an account that is not currently initialized.
@@ -207,9 +217,6 @@ interface IHybridAgileValidator {
 
     /// @dev Thrown when executing a timelock delay change while none is pending.
     error NoPendingDelayChange();
-
-    /// @dev Thrown when an unsupported `AuthKind` is supplied for an action.
-    error InvalidAuthKind(AuthKind auth);
 
     // -------------------------------------------------------------------------
     // Lifecycle & Control-Plane Events
@@ -269,21 +276,22 @@ interface IHybridAgileValidator {
     // -------------------------------------------------------------------------
 
     /// @notice Immediately freezes a slot, halting all daily 4337/1271/8141 validations (S1).
-    /// @dev Authorized by `AuthKind.EMERGENCY` (raw emergency signature bytes), `AuthKind.ALL_ORIGINAL`
-    ///      (`abi.encode(bytes[] sigsPerSlot)` across all current slots, disallowed if an unconfirmed swap exists),
-    ///      or active-only self-call (`msg.sender == account` with empty `signatures` and `AuthKind.ALL_ORIGINAL`).
+    /// @dev Authorized by `AuthKind.EMERGENCY` (raw emergency signature bytes, consuming `emergencyNonce`),
+    ///      `AuthKind.ALL_ORIGINAL` (`abi.encode(bytes[] sigsPerSlot)` across all current slots, consuming
+    ///      `ownerNonce`, disallowed if an unconfirmed swap exists), or active-only self-call
+    ///      (`msg.sender == account` with empty `signatures` and `AuthKind.ALL_ORIGINAL`).
     function freeze(address account, uint8 slotIndex, AuthKind auth, bytes calldata signatures) external;
 
     /// @notice Immediately unfreezes a frozen slot.
-    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all original slots including frozen slots (S5);
-    ///      emergency key and self-call rejected. Disallowed while an unconfirmed swap exists.
+    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all original slots including frozen slots
+    ///      (S5, consuming `ownerNonce`); emergency key and self-call rejected. Disallowed while an unconfirmed swap exists.
     function unfreeze(address account, uint8 slotIndex, bytes calldata signatures) external;
 
     /// @notice Proposes a timelocked replacement of `slotIndex` with `newSlot`, validating S2/S6/uniqueness upfront.
-    /// @dev Authorized by `AuthKind.EMERGENCY` (raw emergency signature bytes), `AuthKind.ALL_ORIGINAL`
-    ///      (`abi.encode(bytes[] sigsPerSlot)` across all current slots), or active-only self-call
-    ///      (`msg.sender == account` with empty `signatures` and `AuthKind.ALL_ORIGINAL`).
-    ///      Blocked while a swap is pending or unconfirmed (S3).
+    /// @dev Authorized by `AuthKind.EMERGENCY` (raw emergency signature bytes, consuming `emergencyNonce`),
+    ///      `AuthKind.ALL_ORIGINAL` (`abi.encode(bytes[] sigsPerSlot)` across all current slots, consuming
+    ///      `ownerNonce`), or active-only self-call (`msg.sender == account` with empty `signatures` and
+    ///      `AuthKind.ALL_ORIGINAL`). Blocked while a swap is pending or unconfirmed (S3).
     function proposeSwap(
         address account,
         uint8 slotIndex,
@@ -293,8 +301,8 @@ interface IHybridAgileValidator {
     ) external;
 
     /// @notice Cancels the currently pending swap proposal.
-    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all original slots including frozen slots (S5);
-    ///      emergency key and self-call rejected. Disallowed while an unconfirmed swap exists.
+    /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all original slots including frozen slots
+    ///      (S5, consuming `ownerNonce`); emergency key and self-call rejected. Disallowed while an unconfirmed swap exists.
     function cancelSwap(address account, bytes calldata signatures) external;
 
     /// @notice Permissionlessly executes the pending swap proposal once `block.timestamp >= executableAfter` (S4).
@@ -303,17 +311,20 @@ interface IHybridAgileValidator {
 
     /// @notice Confirms an `UNCONFIRMED` emergency swap, activating the new slot and latching S6 if no ECC remains.
     /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all current slots (including the newly
-    ///      installed `UNCONFIRMED` slot and any `FROZEN` remaining slots); self-call rejected.
+    ///      installed `UNCONFIRMED` slot and any `FROZEN` remaining slots, consuming `ownerNonce`); self-call rejected.
     function confirmSwap(address account, bytes calldata signatures) external;
 
     /// @notice Rolls back an `UNCONFIRMED` emergency swap to its `previousSlot` and increments `policyEpoch`.
     /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all remaining original slots (including frozen
-    ///      ones) plus the replaced `previousSlot` at `unconfirmed.slotIndex`; self-call rejected.
+    ///      ones) plus the replaced `previousSlot` at `unconfirmed.slotIndex` (consuming `ownerNonce`); self-call rejected.
     function revertSwap(address account, bytes calldata signatures) external;
 
     /// @notice Immediately rotates the dedicated SLH-DSA emergency key.
-    /// @dev Authorized by `abi.encode(bytes[] sigsPerSlot)` from all original slots (including frozen slots)
-    ///      or active-only self-call (`msg.sender == account` with empty `signatures`).
+    /// @dev Authorized by `abi.encode(bytes[] sigsPerSlot)` from all original slots (including frozen slots,
+    ///      consuming `ownerNonce`) or active-only self-call (`msg.sender == account` with empty `signatures`).
+    ///      Reverts with `UnconfirmedSwapExists` while an unconfirmed emergency swap exists,
+    ///      `EmergencySignerMatchesSlot` if `newEmergencySigner` matches any installed slot signer, and
+    ///      `PostQuantumEOASignerNotAllowed` if `newEmergencySigner` is a 20-byte EOA.
     function rotateEmergencyKey(
         address account,
         bytes calldata newEmergencySigner,
@@ -321,9 +332,10 @@ interface IHybridAgileValidator {
         bytes calldata signatures
     ) external;
 
-    /// @notice Updates the swap timelock delay (`>= 1 hours`).
-    /// @dev Authorized by `abi.encode(bytes[] sigsPerSlot)` from all original slots (including frozen slots)
-    ///      or active-only self-call (`msg.sender == account` with empty `signatures`).
+    /// @notice Updates the swap timelock delay (must lie in `[1 hours, 30 days]`).
+    /// @dev Authorized by `abi.encode(bytes[] sigsPerSlot)` from all original slots (including frozen slots,
+    ///      consuming `ownerNonce`) or active-only self-call (`msg.sender == account` with empty `signatures`).
+    ///      Reverts with `UnconfirmedSwapExists` while an unconfirmed emergency swap exists.
     ///      Lengthening applies immediately (clearing any pending shortening); shortening queues a `PendingDelayChange`
     ///      waiting the currently active delay.
     function setTimelockDelay(address account, uint64 newDelay, bytes calldata signatures) external;
@@ -341,8 +353,10 @@ interface IHybridAgileValidator {
     /// @notice Returns the EIP-712 digest signed by required slots for ERC-1271 `isValidSignatureWithSender` (S8).
     function erc1271Digest(address account, address sender, bytes32 hash) external view returns (bytes32);
 
-    /// @notice Returns the EIP-712 digest signed for a control-plane action bound to current `policyEpoch` & `controlNonce` (S8).
-    function controlDigest(address account, bytes32 actionHash) external view returns (bytes32);
+    /// @notice Returns the EIP-712 digest signed for a control-plane action bound to current `policyEpoch`, `auth`,
+    ///         and the independent authority nonce (`emergencyNonce` for `AuthKind.EMERGENCY`, `ownerNonce` for
+    ///         `AuthKind.ALL_ORIGINAL`) (S8).
+    function controlDigest(address account, AuthKind auth, bytes32 actionHash) external view returns (bytes32);
 
     /// @notice Returns the EIP-712 domain separator binding `chainId` and this validator's verifying address (S8).
     function domainSeparator() external view returns (bytes32);
@@ -360,14 +374,17 @@ interface IHybridAgileValidator {
     // Deterministic Action-Hash Helpers (for Off-Chain Signing & Fixtures)
     // -------------------------------------------------------------------------
 
-    /// @notice Returns the canonical action hash for `freeze(slotIndex)` bound into `controlDigest`.
-    function actionHashFreeze(uint8 slotIndex) external pure returns (bytes32);
+    /// @notice Returns the canonical action hash for `freeze(slotIndex, auth)` bound into `controlDigest`.
+    function actionHashFreeze(uint8 slotIndex, AuthKind auth) external pure returns (bytes32);
 
     /// @notice Returns the canonical action hash for `unfreeze(slotIndex)` bound into `controlDigest`.
     function actionHashUnfreeze(uint8 slotIndex) external pure returns (bytes32);
 
-    /// @notice Returns the canonical action hash for `proposeSwap(slotIndex, newSlot)` bound into `controlDigest`.
-    function actionHashProposeSwap(uint8 slotIndex, SlotConfig calldata newSlot) external pure returns (bytes32);
+    /// @notice Returns the canonical action hash for `proposeSwap(slotIndex, newSlot, auth)` bound into `controlDigest`.
+    function actionHashProposeSwap(uint8 slotIndex, SlotConfig calldata newSlot, AuthKind auth)
+        external
+        pure
+        returns (bytes32);
 
     /// @notice Returns the canonical action hash for `cancelSwap()` bound into `controlDigest`.
     function actionHashCancelSwap() external pure returns (bytes32);

@@ -24,9 +24,13 @@ import {IERC8286FrameAccount, IFrameValidator} from "../interfaces/IERC8286Frame
 // Pinned to ERC-8286: ethereum/ERCs@30bfdf9cd3c6c31eb180dded09c2e162a2c248e2 (2026-09-13)
 
 /// @title ReferenceFrameAccount
-/// @notice Minimal contract-dispatched (`executionRoute() == 0x01`) ERC-8286 modular frame account built on
-///         OpenZeppelin `AccountERC7579Hooked` with support for ERC-7579 Type 11 (`MODULE_TYPE_FRAME_VALIDATOR`).
+/// @notice Minimal per-instance, factory-deployed contract-dispatched (`executionRoute() == 0x01`) ERC-8286
+///         modular frame account built on OpenZeppelin `AccountERC7579Hooked` with support for ERC-7579 Type 11
+///         (`MODULE_TYPE_FRAME_VALIDATOR`).
 /// @dev Reference implementation for testing and upstream ERC-8286 discussion. Unaudited; not for production use.
+///      MUST be deployed per account instance (e.g., via a factory or ERC-4337 `initCode`) and is NOT safe as a
+///      shared EIP-7702 singleton delegate because `_DEPLOYER` is immutable and OpenZeppelin `AccountERC7579Hooked`
+///      uses sequential storage slots rather than ERC-7201 namespaced storage.
 contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
     using EnumerableSet for EnumerableSet.AddressSet;
 
@@ -34,7 +38,7 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
     // Errors
     // -------------------------------------------------------------------------
 
-    /// @dev Thrown at construction if `frameEnv_` is the zero address.
+    /// @dev Thrown at construction if `frameEnv_` is the zero address or has no deployed code.
     error InvalidFrameEnv();
 
     /// @dev Thrown at construction if `entryPoint_` is set to EIP-8141's unauthenticated `0xaa` caller (S7).
@@ -88,7 +92,7 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
     /// @param useDelegateApprove_ Set `true` for `FrameEnvReal.yul` (`DELEGATECALL`), `false` for `MockFrameEnv` (`CALL`).
     /// @param entryPoint_ Optional ERC-4337 EntryPoint override (`address(0)` defaults to `ERC4337Utils.ENTRYPOINT_V09`).
     constructor(address frameEnv_, bool useDelegateApprove_, address entryPoint_) {
-        if (frameEnv_ == address(0)) {
+        if (frameEnv_ == address(0) || frameEnv_.code.length == 0) {
             revert InvalidFrameEnv();
         }
         if (entryPoint_ == FrameConstants.ENTRY_POINT) {
@@ -101,10 +105,10 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
     }
 
     /// @notice One-time bootstrap installing `validator` as both ERC-7579 Type 1 and ERC-8286 Type 11.
-    /// @dev Restricted to `_DEPLOYER` or `address(this)` (supporting factory/direct deploys, tests, and EIP-7702
-    ///      self-calls) and permanently sealed once either `initialize` or any `installModule` call succeeds.
-    ///      Deployment and initialization MUST still be performed atomically (e.g., via a factory or ERC-4337
-    ///      `initCode`) to avoid leaving an uninitialized account between deployment and setup.
+    /// @dev Intended strictly for per-instance factory/direct deployments (NOT as a shared EIP-7702 singleton
+    ///      delegate). Restricted to `_DEPLOYER` or `address(this)` and permanently sealed once either `initialize`
+    ///      or any `installModule` call succeeds. Deployment and initialization MUST be performed atomically (e.g.,
+    ///      via a factory or ERC-4337 `initCode`) to avoid leaving an uninitialized account between deploy and setup.
     /// @param validator Dual-type validator contract (e.g. `HybridAgileValidator`).
     /// @param validatorInitData Initialization calldata forwarded to Type 1 `onInstall` (Type 11 receives `""`).
     function initialize(address validator, bytes calldata validatorInitData) external {
@@ -266,8 +270,8 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
                     allSelfTargets = false;
                     break;
                 }
-                bool inAtomicBatch = FrameEnvLib.frameParam(frameEnv, i, FrameConstants.FRAMEPARAM_ATOMIC_BATCH) == 1
-                    || (i > 0 && FrameEnvLib.frameParam(frameEnv, i - 1, FrameConstants.FRAMEPARAM_ATOMIC_BATCH) == 1);
+                bool inAtomicBatch = FrameEnvLib.frameParam(frameEnv, i, FrameConstants.FRAMEPARAM_ATOMIC_BATCH) != 0
+                    || (i > 0 && FrameEnvLib.frameParam(frameEnv, i - 1, FrameConstants.FRAMEPARAM_ATOMIC_BATCH) != 0);
                 if (inAtomicBatch) {
                     hasAtomic = true;
                 } else {

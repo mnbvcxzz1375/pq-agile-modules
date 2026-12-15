@@ -22,11 +22,12 @@
 //   - 0x16525c7f : txParam(uint256)
 //   - 0xff846610 : frameParam(uint256,uint256)
 //   - 0xc371ae11 : hasClaim(address,bytes32,bytes32)
-//   - 0xfca0025d : approve(uint8)  [MUST be invoked via DELEGATECALL so ADDRESS == resolved_target]
+//   - 0xfca0025d : approve(uint8)  [MUST be invoked via DELEGATECALL; direct calls to FrameEnvReal revert]
 
 object "FrameEnvReal" {
     code {
         datacopy(0, dataoffset("runtime"), datasize("runtime"))
+        setimmutable(0, "self", address())
         return(0, datasize("runtime"))
     }
     object "runtime" {
@@ -65,13 +66,13 @@ object "FrameEnvReal" {
             }
             case 0xfca0025d {
                 // approve(uint8 scope)
-                // Invoked via DELEGATECALL from resolved_target so ADDRESS == resolved_target.
+                // Must be invoked via DELEGATECALL from resolved_target so ADDRESS == resolved_target.
+                // Direct calls to FrameEnvReal always revert to prevent unauthorized APPROVE on self.
+                if eq(address(), loadimmutable("self")) { revert(0, 0) }
                 if iszero(eq(calldatasize(), 36)) { revert(0, 0) }
                 let scope := calldataload(4)
                 if shr(8, scope) { revert(0, 0) }
-                mstore(0, scope)
-                verbatim_3i_0o(hex"aa", 0, 32, scope)
-                stop()
+                verbatim_3i_0o(hex"aa", 0, 0, scope)
             }
             default {
                 revert(0, 0)

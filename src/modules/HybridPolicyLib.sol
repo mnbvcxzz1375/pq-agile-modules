@@ -20,6 +20,9 @@ library HybridPolicyLib {
     /// @notice Hard lower bound for any swap timelock delay.
     uint64 internal constant MIN_TIMELOCK_DELAY = 1 hours;
 
+    /// @notice Hard upper bound for any swap timelock delay (prevents permanent griefing/lockout).
+    uint64 internal constant MAX_TIMELOCK_DELAY = 30 days;
+
     /// @dev Minimum byte length for a valid ERC-7913 signer (`address` = 20 bytes, or `verifier (20 B) || key`).
     uint256 internal constant MIN_SIGNER_LEN = 20;
 
@@ -85,6 +88,22 @@ library HybridPolicyLib {
             revert IHybridAgileValidator.InvalidEmergencyFamily(family);
         }
         _validateSigner(emergencySigner);
+    }
+
+    /// @notice Enforces that `emergencySigner` does not match any required slot's signer.
+    function validateEmergencyDistinctFromSlots(
+        IHybridAgileValidator.SlotConfig[] memory slots,
+        bytes memory emergencySigner
+    ) internal pure {
+        bytes32 emergencyHash = keccak256(emergencySigner);
+        uint256 len = slots.length;
+        for (uint8 i = 0; i < len; ++i) {
+            if (keccak256(slots[i].signer) == emergencyHash) {
+                // Bounded loop over validated slot set (len <= MAX_SLOTS == 4).
+                // forge-lint: disable-next-line(require-revert-in-loop)
+                revert IHybridAgileValidator.EmergencySignerMatchesSlot(i);
+            }
+        }
     }
 
     /// @notice Validates an entire required slot set against bounds, slot well-formedness, uniqueness, S6, and S2.
@@ -162,15 +181,18 @@ library HybridPolicyLib {
         return false;
     }
 
-    /// @notice Enforces the hard lower bound `delay >= MIN_TIMELOCK_DELAY (1 hours)`.
+    /// @notice Enforces the timelock delay bounds `[MIN_TIMELOCK_DELAY (1 hours), MAX_TIMELOCK_DELAY (30 days)]`.
     function validateTimelockDelay(uint64 delay) internal pure {
         if (delay < MIN_TIMELOCK_DELAY) {
             revert IHybridAgileValidator.TimelockDelayTooShort(delay, MIN_TIMELOCK_DELAY);
         }
+        if (delay > MAX_TIMELOCK_DELAY) {
+            revert IHybridAgileValidator.TimelockDelayTooLong(delay, MAX_TIMELOCK_DELAY);
+        }
     }
 
     /// @notice Resolves an installation timelock delay, mapping `0 -> DEFAULT_TIMELOCK_DELAY (48 hours)` and
-    ///         enforcing `>= MIN_TIMELOCK_DELAY (1 hours)` for all non-zero values.
+    ///         enforcing `[MIN_TIMELOCK_DELAY (1 hours), MAX_TIMELOCK_DELAY (30 days)]` for all non-zero values.
     function resolveTimelockDelay(uint64 delay) internal pure returns (uint64) {
         if (delay == 0) {
             return DEFAULT_TIMELOCK_DELAY;

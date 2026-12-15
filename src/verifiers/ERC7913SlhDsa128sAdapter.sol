@@ -42,12 +42,20 @@ contract ERC7913SlhDsa128sAdapter is IERC7913SignatureVerifier {
             return INVALID_SIGNATURE;
         }
 
-        (bool ok, bytes memory result) = SLH_VERIFIER.staticcall(
-            abi.encodeCall(IPQVerifier.verify, (PQAlgorithms.SLH_DSA_SHA2_128S, key, abi.encodePacked(hash), signature))
+        bytes memory callData = abi.encodeCall(
+            IPQVerifier.verify, (PQAlgorithms.SLH_DSA_SHA2_128S, key, abi.encodePacked(hash), signature)
         );
+        address verifier = SLH_VERIFIER;
+        bool ok;
+        uint256 word;
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), verifier, add(callData, 32), mload(callData), 0x00, 0x20)
+            ok := and(ok, eq(returndatasize(), 32))
+            word := mload(0x00)
+        }
 
-        // Decode as uint256 (never reverts for length == 32) and require exact canonical ABI `true` (1).
-        if (ok && result.length == 32 && abi.decode(result, (uint256)) == 1) {
+        // Require exact 32-byte canonical ABI `true` (1) (S9).
+        if (ok && word == 1) {
             return IERC7913SignatureVerifier.verify.selector;
         }
 

@@ -8,6 +8,7 @@ import {
 } from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
 import {PackedUserOperation} from "@openzeppelin/contracts/interfaces/IERC4337.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
+import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
 import {ERC4337Utils} from "@openzeppelin/contracts/account/utils/ERC4337Utils.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
@@ -45,16 +46,16 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     bytes32 public constant ERC1271_AUTH_TYPEHASH =
         keccak256("ERC1271Auth(address account,uint64 policyEpoch,address sender,bytes32 hash)");
 
-    /// @notice EIP-712 typehash binding control-plane action signatures to account, epoch, nonce, and `actionHash` (S8).
+    /// @notice EIP-712 typehash binding control-plane action signatures to account, epoch, authority, nonce, and `actionHash` (S8).
     bytes32 public constant CONTROL_ACTION_TYPEHASH =
-        keccak256("ControlAction(address account,uint64 policyEpoch,uint64 controlNonce,bytes32 actionHash)");
+        keccak256("ControlAction(address account,uint64 policyEpoch,uint8 authKind,uint64 nonce,bytes32 actionHash)");
 
     /// @dev Canonical action typehashes pinned for off-chain control-plane signers and deterministic fixtures.
     ///      Exposed externally via the deterministic `actionHash*` pure helpers in `IHybridAgileValidator`.
-    bytes32 internal constant ACTION_FREEZE_TYPEHASH = keccak256("Freeze(uint8 slotIndex)");
+    bytes32 internal constant ACTION_FREEZE_TYPEHASH = keccak256("Freeze(uint8 slotIndex,uint8 auth)");
     bytes32 internal constant ACTION_UNFREEZE_TYPEHASH = keccak256("Unfreeze(uint8 slotIndex)");
     bytes32 internal constant ACTION_PROPOSE_SWAP_TYPEHASH = keccak256(
-        "ProposeSwap(uint8 slotIndex,bytes32 signerHash,address frameVerifier,bytes32 frameKey,uint8 family)"
+        "ProposeSwap(uint8 slotIndex,bytes32 signerHash,address frameVerifier,bytes32 frameKey,uint8 family,uint8 auth)"
     );
     bytes32 internal constant ACTION_CANCEL_SWAP_TYPEHASH = keccak256("CancelSwap()");
     bytes32 internal constant ACTION_CONFIRM_SWAP_TYPEHASH = keccak256("ConfirmSwap()");
@@ -75,16 +76,19 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     // ERC-7201 Namespaced Storage
     // -------------------------------------------------------------------------
 
-    /// @dev Per-account validator state and permanent tombstones (`classicalRetired`, `policyEpoch`, `controlNonce`).
+    /// @dev Per-account validator state and permanent tombstones (`classicalRetired`, `policyEpoch`, `ownerNonce`,
+    ///      `emergencyNonce`). Hot validation fields (`installCount`, `policyEpoch`, `ownerNonce`, `emergencyNonce`,
+    ///      `classicalRetired`, `emergencyFamily`) pack into a single 27-byte storage slot.
     struct AccountState {
         SlotState[] slots;
         bytes emergencySigner;
         AlgoFamily emergencyFamily;
-        uint64 policyEpoch;
-        uint64 controlNonce;
-        uint64 timelockDelay;
         bool classicalRetired;
         uint8 installCount;
+        uint64 policyEpoch;
+        uint64 ownerNonce;
+        uint64 emergencyNonce;
+        uint64 timelockDelay;
         SwapProposal pendingSwap;
         UnconfirmedSwap unconfirmed;
         PendingDelayChange pendingDelay;
@@ -124,15 +128,17 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     }
 
     /// @inheritdoc IERC7579Module
-    /// @dev Supports dual-type installation (Type 1 + Type 11) via `installCount` ref-counting:
+    /// @dev Supports dual-type installation (Type 1 + Type 11) via `installCount` ref-counting (capped at 2):
     ///      - First install (`installCount == 0`): requires ABI-encoded `InitConfig`, enforces S2, S6 (against
-    ///        any persisted `classicalRetired` tombstone), uniqueness, emergency config, and timelock floor.
-    ///      - Subsequent install (`installCount > 0`): requires empty `data` and increments `installCount`.
+    ///        any persisted `classicalRetired` tombstone), uniqueness, PQ non-EOA rule, emergency config &
+    ///        distinctness from slots, and timelock bounds `[1 hours, 30 days]`. Pure-PQ installs immediately
+    ///        latch `classicalRetired = true`.
+    ///      - Second install (`installCount == 1`): requires empty `data` and increments `installCount` to 2.
     function onInstall(bytes calldata data) external override {
         AccountState storage acct = _getStorage().accounts[msg.sender];
 
         if (acct.installCount > 0) {
-            if (data.length > 0) {
+            if (data.length > 0 || acct.installCount >= 2) {
                 revert AlreadyInitialized(msg.sender);
             }
             ++acct.installCount;
@@ -147,10 +153,14 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         InitConfig memory cfg = abi.decode(data, (InitConfig));
         HybridPolicyLib.validateSlotSet(cfg.slots, acct.classicalRetired);
         HybridPolicyLib.validateEmergencyConfig(cfg.emergencySigner, cfg.emergencyFamily);
+        HybridPolicyLib.validateEmergencyDistinctFromSlots(cfg.slots, cfg.emergencySigner);
+        _requireNotPqEoa(cfg.emergencySigner, cfg.emergencyFamily);
         uint64 resolvedDelay = HybridPolicyLib.resolveTimelockDelay(cfg.timelockDelay);
+        _checkedExecutableAfter(resolvedDelay);
 
         uint256 slotCount = cfg.slots.length;
         for (uint256 i = 0; i < slotCount; ++i) {
+            _requireNotPqEoa(cfg.slots[i].signer, cfg.slots[i].family);
             acct.slots.push(SlotState({config: cfg.slots[i], status: SlotStatus.ACTIVE}));
         }
 
@@ -162,12 +172,13 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         // Safe: `HybridPolicyLib.validateSlotSet` bounds `slotCount <= MAX_SLOTS (4)`.
         // forge-lint: disable-next-line(unsafe-typecast)
         emit ValidatorInstalled(msg.sender, acct.policyEpoch, uint8(slotCount), resolvedDelay);
+        _maybeRetireClassical(acct, msg.sender);
     }
 
     /// @inheritdoc IERC7579Module
     /// @dev Decrements `installCount`. Only when the final reference is removed (`installCount == 0`) are
     ///      active slots, emergency key, timelock, and pending transitions cleared and `policyEpoch` advanced.
-    ///      Permanent tombstones (`classicalRetired`, `policyEpoch`, `controlNonce`) are preserved across uninstall.
+    ///      Permanent tombstones (`classicalRetired`, `policyEpoch`, `ownerNonce`, `emergencyNonce`) are preserved.
     function onUninstall(bytes calldata) external override {
         AccountState storage acct = _getStorage().accounts[msg.sender];
 
@@ -241,15 +252,6 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         return _verifySlots(acct, digest, signature, true, false) ? IERC1271.isValidSignature.selector : ERC1271_INVALID;
     }
 
-    /// @notice External self-call helper for non-reverting ABI decoding of `bytes[]` signatures (S9).
-    /// @dev Invoked via `try this._decodeSignatures(encoded)` so malformed ABI offsets/lengths fail cleanly
-    ///      instead of reverting `validateUserOp`, `isValidSignatureWithSender`, or control-plane checks.
-    // Leading underscore marks internal self-call helper per specification.
-    // forge-lint: disable-next-line(mixed-case-function)
-    function _decodeSignatures(bytes calldata encoded) external pure returns (bytes[] memory sigs) {
-        return abi.decode(encoded, (bytes[]));
-    }
-
     // -------------------------------------------------------------------------
     // ERC-8286 Frame Validation (S1, S7, S9, S10)
     // -------------------------------------------------------------------------
@@ -261,6 +263,12 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     function validateFrame(bytes calldata data) external view override returns (uint8 approvalMode) {
         if (data.length > 1) {
             return FrameConstants.APPROVE_NONE;
+        }
+        if (data.length == 1) {
+            uint8 requested = uint8(data[0]);
+            if (requested == FrameConstants.APPROVE_NONE || requested > FrameConstants.APPROVE_SCOPE_MASK) {
+                return FrameConstants.APPROVE_NONE;
+            }
         }
 
         AccountState storage acct = _getStorage().accounts[msg.sender];
@@ -338,7 +346,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
             authMode = AUTH_MODE_ALL_ALLOW_SELF;
         }
 
-        _authorizeControl(acct, account, actionHashFreeze(slotIndex), authMode, signatures);
+        _authorizeControl(acct, account, actionHashFreeze(slotIndex, auth), authMode, signatures);
 
         acct.slots[slotIndex].status = SlotStatus.FROZEN;
         emit SlotFrozen(account, slotIndex, auth);
@@ -385,7 +393,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         _authorizeControl(
             acct,
             account,
-            actionHashProposeSwap(slotIndex, newSlot),
+            actionHashProposeSwap(slotIndex, newSlot, auth),
             byEmergency ? AUTH_MODE_EMERGENCY : AUTH_MODE_ALL_ALLOW_SELF,
             signatures
         );
@@ -434,7 +442,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         bool byEmergency = p.byEmergency;
         AlgoFamily newFamily = p.newSlot.family;
 
-        // Re-validate candidate slot set against current S2/S6/uniqueness policy before mutating state.
+        // Re-validate candidate slot set against current S2/S6/uniqueness/PQ-EOA/emergency-distinctness policy.
         _buildCandidateAndValidate(acct, idx, p.newSlot);
 
         if (byEmergency) {
@@ -507,6 +515,17 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
             revert UnconfirmedSwapExists();
         }
         HybridPolicyLib.validateEmergencyConfig(newEmergencySigner, family);
+        _requireNotPqEoa(newEmergencySigner, family);
+
+        bytes32 newEmergHash = keccak256(newEmergencySigner);
+        uint256 slotCount = acct.slots.length;
+        for (uint8 i = 0; i < slotCount; ++i) {
+            if (keccak256(acct.slots[i].config.signer) == newEmergHash) {
+                // Bounded loop (slotCount <= MAX_SLOTS == 4).
+                // forge-lint: disable-next-line(require-revert-in-loop)
+                revert EmergencySignerMatchesSlot(i);
+            }
+        }
 
         _authorizeControl(
             acct,
@@ -518,7 +537,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
 
         acct.emergencySigner = newEmergencySigner;
         acct.emergencyFamily = family;
-        emit EmergencyKeyRotated(account, keccak256(newEmergencySigner), family);
+        emit EmergencyKeyRotated(account, newEmergHash, family);
     }
 
     /// @inheritdoc IHybridAgileValidator
@@ -580,8 +599,13 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     }
 
     /// @inheritdoc IHybridAgileValidator
-    function controlDigest(address account, bytes32 actionHash) external view override returns (bytes32) {
-        return _controlDigest(account, _getStorage().accounts[account], actionHash);
+    function controlDigest(address account, AuthKind auth, bytes32 actionHash)
+        external
+        view
+        override
+        returns (bytes32)
+    {
+        return _controlDigest(account, _getStorage().accounts[account], auth, actionHash);
     }
 
     /// @inheritdoc IHybridAgileValidator
@@ -597,7 +621,8 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         uint8 slotCount = uint8(acct.slots.length);
         return PolicyView({
             policyEpoch: acct.policyEpoch,
-            controlNonce: acct.controlNonce,
+            ownerNonce: acct.ownerNonce,
+            emergencyNonce: acct.emergencyNonce,
             timelockDelay: acct.timelockDelay,
             classicalRetired: acct.classicalRetired,
             installCount: acct.installCount,
@@ -627,8 +652,8 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     // -------------------------------------------------------------------------
 
     /// @inheritdoc IHybridAgileValidator
-    function actionHashFreeze(uint8 slotIndex) public pure override returns (bytes32) {
-        return keccak256(abi.encode(ACTION_FREEZE_TYPEHASH, slotIndex));
+    function actionHashFreeze(uint8 slotIndex, AuthKind auth) public pure override returns (bytes32) {
+        return keccak256(abi.encode(ACTION_FREEZE_TYPEHASH, slotIndex, uint8(auth)));
     }
 
     /// @inheritdoc IHybridAgileValidator
@@ -637,7 +662,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     }
 
     /// @inheritdoc IHybridAgileValidator
-    function actionHashProposeSwap(uint8 slotIndex, SlotConfig calldata newSlot)
+    function actionHashProposeSwap(uint8 slotIndex, SlotConfig calldata newSlot, AuthKind auth)
         public
         pure
         override
@@ -650,7 +675,8 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
                 keccak256(newSlot.signer),
                 newSlot.frameVerifier,
                 newSlot.frameKey,
-                uint8(newSlot.family)
+                uint8(newSlot.family),
+                uint8(auth)
             )
         );
     }
@@ -705,6 +731,22 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         }
     }
 
+    /// @dev Prevents classical ECDSA EOA signers from being installed into post-quantum slots or emergency keys.
+    ///      20-byte contract signers (ERC-1271) and >20-byte ERC-7913 signers (`verifier || key`) remain allowed.
+    function _requireNotPqEoa(bytes memory signer, AlgoFamily family) private view {
+        if (family != AlgoFamily.CLASSICAL_ECC && signer.length == 20) {
+            address signerAddr;
+            assembly ("memory-safe") {
+                signerAddr := shr(96, mload(add(signer, 32)))
+            }
+            if (signerAddr.code.length == 0) {
+                // Bounded config check (called standalone or inside `onInstall` with slotCount <= 4).
+                // forge-lint: disable-next-line(require-revert-in-loop)
+                revert PostQuantumEOASignerNotAllowed();
+            }
+        }
+    }
+
     function _allSlotsActive(AccountState storage acct) private view returns (bool) {
         uint256 slotCount = acct.slots.length;
         for (uint256 i = 0; i < slotCount; ++i) {
@@ -716,15 +758,16 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     }
 
     function _checkedExecutableAfter(uint64 delay) private view returns (uint64) {
-        uint256 target = block.timestamp + uint256(delay);
         // Overflow guard only; multi-hour timelocks (>= 1 hours) are unaffected by block timestamp drift.
-        // forge-lint: disable-next-line(block-timestamp)
-        if (target > type(uint64).max) {
+        // forge-lint: disable-next-line(block-timestamp,unsafe-typecast)
+        if (block.timestamp > type(uint64).max || uint64(block.timestamp) > type(uint64).max - delay) {
             revert TimelockOverflow(block.timestamp, delay);
         }
-        // Safe: bounded `<= type(uint64).max` directly above.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        return uint64(target);
+        unchecked {
+            // Safe: `block.timestamp <= type(uint64).max` and `uint64(block.timestamp) <= type(uint64).max - delay`.
+            // forge-lint: disable-next-line(unsafe-typecast,block-timestamp)
+            return uint64(block.timestamp) + delay;
+        }
     }
 
     function _requireTimelockExpired(uint64 executableAfter) private view {
@@ -741,12 +784,14 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         private
         view
     {
+        _requireNotPqEoa(newSlot.signer, newSlot.family);
         uint256 slotCount = acct.slots.length;
         SlotConfig[] memory candidate = new SlotConfig[](slotCount);
         for (uint256 i = 0; i < slotCount; ++i) {
             candidate[i] = (i == slotIndex) ? newSlot : acct.slots[i].config;
         }
         HybridPolicyLib.validateSlotSet(candidate, acct.classicalRetired);
+        HybridPolicyLib.validateEmergencyDistinctFromSlots(candidate, acct.emergencySigner);
     }
 
     function _maybeRetireClassical(AccountState storage acct, address account) private {
@@ -775,26 +820,100 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         return _hashTypedDataV4(keccak256(abi.encode(ERC1271_AUTH_TYPEHASH, account, policyEpoch, sender, hash)));
     }
 
-    function _controlDigest(address account, AccountState storage acct, bytes32 actionHash)
+    function _controlDigest(address account, AccountState storage acct, AuthKind auth, bytes32 actionHash)
         private
         view
         returns (bytes32)
     {
+        uint64 nonce = (auth == AuthKind.EMERGENCY) ? acct.emergencyNonce : acct.ownerNonce;
         return _hashTypedDataV4(
-            keccak256(abi.encode(CONTROL_ACTION_TYPEHASH, account, acct.policyEpoch, acct.controlNonce, actionHash))
+            keccak256(abi.encode(CONTROL_ACTION_TYPEHASH, account, acct.policyEpoch, uint8(auth), nonce, actionHash))
         );
     }
 
-    /// @dev Safely decodes `bytes[]` via a self-`STATICCALL` so arbitrary calldata never reverts (S9).
-    function _tryDecodeSignatures(bytes calldata encoded) internal view returns (bool ok, bytes[] memory sigs) {
-        if (encoded.length < 64) {
-            return (false, sigs);
+    /// @dev Zero-copy, overflow-safe calldata bounds validator for canonical `abi.encode(bytes[] sigs)` with exact
+    ///      element count `expectedCount <= MAX_SLOTS (4)`. Rejects malformed layouts and ABI-aliasing memory bombs in
+    ///      O(1) without allocating memory or making external self-calls (S9).
+    function _trySliceSignatures(bytes calldata encoded, uint256 expectedCount)
+        private
+        pure
+        returns (bool ok, uint256[4] memory starts, uint256[4] memory ends)
+    {
+        uint256 len = encoded.length;
+        if (expectedCount > HybridPolicyLib.MAX_SLOTS || len < 64 + expectedCount * 32) {
+            return (false, starts, ends);
         }
-        try this._decodeSignatures(encoded) returns (bytes[] memory decoded) {
-            return (true, decoded);
-        } catch {
-            return (false, sigs);
+
+        uint256 outerOffset;
+        uint256 arrayLen;
+        assembly ("memory-safe") {
+            outerOffset := calldataload(encoded.offset)
+            arrayLen := calldataload(add(encoded.offset, 32))
         }
+        if (outerOffset != 0x20 || arrayLen != expectedCount) {
+            return (false, starts, ends);
+        }
+
+        uint256 maxRelOffset = len - 64;
+        for (uint256 i = 0; i < expectedCount; ++i) {
+            uint256 relOffset;
+            assembly ("memory-safe") {
+                relOffset := calldataload(add(add(encoded.offset, 64), shl(5, i)))
+            }
+            if (relOffset > maxRelOffset || maxRelOffset - relOffset < 32) {
+                return (false, starts, ends);
+            }
+            uint256 lenPos = 64 + relOffset;
+            uint256 elemLen;
+            assembly ("memory-safe") {
+                elemLen := calldataload(add(encoded.offset, lenPos))
+            }
+            uint256 sigStart = lenPos + 32;
+            if (elemLen > len - sigStart) {
+                return (false, starts, ends);
+            }
+            starts[i] = sigStart;
+            ends[i] = sigStart + elemLen;
+        }
+        return (true, starts, ends);
+    }
+
+    /// @dev Verifies a single ERC-7913 / ERC-1271 / EOA signature directly from calldata via `STATICCALL` (S9/S10),
+    ///      capping ERC-7913 returndata copy to 32 bytes to prevent returnbomb DoS.
+    function _isValidSignerSignature(bytes memory signer, bytes32 digest, bytes calldata signature)
+        private
+        view
+        returns (bool)
+    {
+        uint256 signerLen = signer.length;
+        if (signerLen < 20) {
+            return false;
+        }
+        address verifier;
+        assembly ("memory-safe") {
+            verifier := shr(96, mload(add(signer, 32)))
+        }
+        if (signerLen == 20) {
+            return SignatureChecker.isValidSignatureNowCalldata(verifier, digest, signature);
+        }
+
+        uint256 keyLen;
+        unchecked {
+            keyLen = signerLen - 20;
+        }
+        bytes memory key = new bytes(keyLen);
+        assembly ("memory-safe") {
+            mcopy(add(key, 32), add(signer, 52), keyLen)
+        }
+        bytes memory callData = abi.encodeCall(IERC7913SignatureVerifier.verify, (key, digest, signature));
+        bool ok;
+        bytes32 word;
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), verifier, add(callData, 32), mload(callData), 0x00, 0x20)
+            ok := and(ok, eq(returndatasize(), 32))
+            word := mload(0x00)
+        }
+        return ok && word == bytes32(IERC7913SignatureVerifier.verify.selector);
     }
 
     /// @dev Verifies all required slots via `STATICCALL` (S10). When `requireAllActive` is true, enforces S1
@@ -812,17 +931,18 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
             return false;
         }
 
-        (bool decodedOk, bytes[] memory sigs) = _tryDecodeSignatures(encodedSignatures);
-        if (!decodedOk || sigs.length != slotCount) {
+        (bool decodedOk, uint256[4] memory starts, uint256[4] memory ends) =
+            _trySliceSignatures(encodedSignatures, slotCount);
+        if (!decodedOk) {
             return false;
         }
 
-        uint8 unconfIdx = acct.unconfirmed.slotIndex;
+        uint8 unconfIdx = usePreviousForUnconfirmed ? acct.unconfirmed.slotIndex : 0;
         for (uint256 i = 0; i < slotCount; ++i) {
             bytes memory signer = (usePreviousForUnconfirmed && i == unconfIdx)
                 ? acct.unconfirmed.previousSlot.signer
                 : acct.slots[i].config.signer;
-            if (!SignatureChecker.isValidSignatureNow(signer, digest, sigs[i])) {
+            if (!_isValidSignerSignature(signer, digest, encodedSignatures[starts[i]:ends[i]])) {
                 return false;
             }
         }
@@ -831,7 +951,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     }
 
     /// @dev Enforces bounded account self-call rules (Review Focus #5), verifies EIP-712 control signatures (S8/S10),
-    ///      and increments `controlNonce` on success.
+    ///      and increments the authority-specific nonce (`emergencyNonce` or `ownerNonce`) independently on success.
     function _authorizeControl(
         AccountState storage acct,
         address account,
@@ -839,21 +959,26 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         uint8 authMode,
         bytes calldata signatures
     ) private {
+        bool isEmergency = (authMode == AUTH_MODE_EMERGENCY);
         if (msg.sender == account && signatures.length == 0) {
             if (authMode != AUTH_MODE_ALL_ALLOW_SELF || !_allSlotsActive(acct)) {
                 revert SelfCallNotAllowed();
             }
         } else {
-            bytes32 digest = _controlDigest(account, acct, actionHash);
-            bool ok = (authMode == AUTH_MODE_EMERGENCY)
-                ? (signatures.length > 0
-                        && SignatureChecker.isValidSignatureNow(acct.emergencySigner, digest, signatures))
+            AuthKind authKind = isEmergency ? AuthKind.EMERGENCY : AuthKind.ALL_ORIGINAL;
+            bytes32 digest = _controlDigest(account, acct, authKind, actionHash);
+            bool ok = isEmergency
+                ? (signatures.length > 0 && _isValidSignerSignature(acct.emergencySigner, digest, signatures))
                 : _verifySlots(acct, digest, signatures, false, authMode == AUTH_MODE_REVERT_EXPLICIT);
             if (!ok) {
                 revert UnauthorizedControlAction();
             }
         }
 
-        ++acct.controlNonce;
+        if (isEmergency) {
+            ++acct.emergencyNonce;
+        } else {
+            ++acct.ownerNonce;
+        }
     }
 }
