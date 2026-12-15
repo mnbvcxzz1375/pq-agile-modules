@@ -59,6 +59,10 @@ USEROP_MAX_FEE_PER_GAS = 1_000_000_000  # 1 gwei
 ALGO_FAMILY_LATTICE_MLDSA = 2
 ALGO_FAMILY_HASH_SLHDSA = 5
 
+# AuthKind enum values matching IHybridAgileValidator.sol.
+AUTH_KIND_EMERGENCY = 0
+AUTH_KIND_ALL_ORIGINAL = 1
+
 
 def _bitrev8(k: int) -> int:
     return int(f"{k:08b}"[::-1], 2)
@@ -275,11 +279,12 @@ if (input.op === "keccak256_batch") {
 
 
 def _run_node(payload: dict) -> dict:
-    node_modules = SCRIPTS_DIR / "node_modules" / "@noble" / "post-quantum"
-    if not node_modules.exists():
-        raise SystemExit(
-            f"Missing {node_modules}. Run `npm install --prefix scripts --no-package-lock` first."
-        )
+    for pkg in ("post-quantum", "hashes"):
+        pkg_dir = SCRIPTS_DIR / "node_modules" / "@noble" / pkg
+        if not pkg_dir.exists():
+            raise SystemExit(
+                f"Missing {pkg_dir}. Run `npm install --prefix scripts --no-package-lock` first."
+            )
     proc = subprocess.run(
         ["node", "-e", NODE_DRIVER, str(SCRIPTS_DIR)],
         input=json.dumps(payload).encode("utf-8"),
@@ -424,12 +429,12 @@ def scenario_requests(
             "userop_auth_typehash": b"UserOpAuth(address account,uint64 policyEpoch,bytes32 userOpHash)",
             "erc1271_auth_typehash": b"ERC1271Auth(address account,uint64 policyEpoch,address sender,bytes32 hash)",
             "control_action_typehash": (
-                b"ControlAction(address account,uint64 policyEpoch,uint64 controlNonce,bytes32 actionHash)"
+                b"ControlAction(address account,uint64 policyEpoch,uint8 authKind,uint64 nonce,bytes32 actionHash)"
             ),
-            "action_freeze_typehash": b"Freeze(uint8 slotIndex)",
+            "action_freeze_typehash": b"Freeze(uint8 slotIndex,uint8 auth)",
             "action_unfreeze_typehash": b"Unfreeze(uint8 slotIndex)",
             "action_propose_swap_typehash": (
-                b"ProposeSwap(uint8 slotIndex,bytes32 signerHash,address frameVerifier,bytes32 frameKey,uint8 family)"
+                b"ProposeSwap(uint8 slotIndex,bytes32 signerHash,address frameVerifier,bytes32 frameKey,uint8 family,uint8 auth)"
             ),
             "action_cancel_swap_typehash": b"CancelSwap()",
             "action_confirm_swap_typehash": b"ConfirmSwap()",
@@ -504,7 +509,7 @@ def scenario_requests(
         "signer_hash_attacker_slh": attacker_slh_signer,
         "signer_hash_attacker_mldsa2": attacker_mldsa2_signer,
         "signer_hash_emerg2": emerg2_signer,
-        "action_freeze_1": b1["action_freeze_typehash"] + _abi_uint(1),
+        "action_freeze_1_emerg": b1["action_freeze_typehash"] + _abi_uint(1) + _abi_uint(AUTH_KIND_EMERGENCY),
         "action_unfreeze_1": b1["action_unfreeze_typehash"] + _abi_uint(1),
         "action_cancel_swap": b1["action_cancel_swap_typehash"],
         "action_confirm_swap": b1["action_confirm_swap_typehash"],
@@ -520,37 +525,41 @@ def scenario_requests(
     validator_nonce_prefix = int.from_bytes(addr_validator, "big") << 96
 
     b3_in: Dict[str, bytes] = {
-        "action_propose_slot1_slh": (
+        "action_propose_slot1_slh_emerg": (
             b1["action_propose_swap_typehash"]
             + _abi_uint(1)
             + b2["signer_hash_slh_slot"]
             + _abi_address(ZERO_ADDRESS)
             + ZERO_BYTES32
             + _abi_uint(ALGO_FAMILY_HASH_SLHDSA)
+            + _abi_uint(AUTH_KIND_EMERGENCY)
         ),
-        "action_propose_slot1_attacker_slh": (
+        "action_propose_slot1_attacker_slh_emerg": (
             b1["action_propose_swap_typehash"]
             + _abi_uint(1)
             + b2["signer_hash_attacker_slh"]
             + _abi_address(ZERO_ADDRESS)
             + ZERO_BYTES32
             + _abi_uint(ALGO_FAMILY_HASH_SLHDSA)
+            + _abi_uint(AUTH_KIND_EMERGENCY)
         ),
-        "action_propose_slot0_attacker_mldsa2": (
+        "action_propose_slot0_attacker_mldsa2_emerg": (
             b1["action_propose_swap_typehash"]
             + _abi_uint(0)
             + b2["signer_hash_attacker_mldsa2"]
             + _abi_address(ZERO_ADDRESS)
             + ZERO_BYTES32
             + _abi_uint(ALGO_FAMILY_LATTICE_MLDSA)
+            + _abi_uint(AUTH_KIND_EMERGENCY)
         ),
-        "action_propose_slot0_slh": (
+        "action_propose_slot0_slh_all": (
             b1["action_propose_swap_typehash"]
             + _abi_uint(0)
             + b2["signer_hash_slh_slot"]
             + _abi_address(ZERO_ADDRESS)
             + ZERO_BYTES32
             + _abi_uint(ALGO_FAMILY_HASH_SLHDSA)
+            + _abi_uint(AUTH_KIND_ALL_ORIGINAL)
         ),
         "action_rotate_emerg2": (
             b1["action_rotate_emerg_typehash"]
@@ -589,44 +598,79 @@ def scenario_requests(
 
     # Collect all action hashes into one lookup dict.
     action_hashes = {
-        "freeze_1": b2["action_freeze_1"],
+        "freeze_1_emerg": b2["action_freeze_1_emerg"],
         "unfreeze_1": b2["action_unfreeze_1"],
         "cancel_swap": b2["action_cancel_swap"],
         "confirm_swap": b2["action_confirm_swap"],
         "revert_swap": b2["action_revert_swap"],
-        "propose_slot1_slh": b3["action_propose_slot1_slh"],
-        "propose_slot1_attacker_slh": b3["action_propose_slot1_attacker_slh"],
-        "propose_slot0_attacker_mldsa2": b3["action_propose_slot0_attacker_mldsa2"],
-        "propose_slot0_slh": b3["action_propose_slot0_slh"],
+        "propose_slot1_slh_emerg": b3["action_propose_slot1_slh_emerg"],
+        "propose_slot1_attacker_slh_emerg": b3["action_propose_slot1_attacker_slh_emerg"],
+        "propose_slot0_attacker_mldsa2_emerg": b3["action_propose_slot0_attacker_mldsa2_emerg"],
+        "propose_slot0_slh_all": b3["action_propose_slot0_slh_all"],
         "rotate_emerg2": b3["action_rotate_emerg2"],
     }
 
-    # Control-plane digests to sign: (vector_name, algo, key_name, policy_epoch, control_nonce, action_key).
+    # Control-plane digests to sign:
+    #   (vector_name, algo, key_name, policy_epoch, auth_kind, authority_nonce, action_key).
+    # `EMERGENCY` consumes `emergencyNonce`; `ALL_ORIGINAL` consumes `ownerNonce`.
     control_specs = [
         # Scenario 1: lattice compromised -> freeze(1), proposeSwap(1, slhDsaSlot), execute, confirmSwap
-        ("s1_freeze1_emerg1", "slh", "emergency1", 0, 0, "freeze_1"),
-        ("s1_propose_slot1_slh_emerg1", "slh", "emergency1", 0, 1, "propose_slot1_slh"),
-        ("s1_confirm_slotHashPQ", "slh", "slotHashPQ", 1, 2, "confirm_swap"),
+        ("s1_freeze1_emerg1", "slh", "emergency1", 0, AUTH_KIND_EMERGENCY, 0, "freeze_1_emerg"),
+        ("s1_propose_slot1_slh_emerg1", "slh", "emergency1", 0, AUTH_KIND_EMERGENCY, 1, "propose_slot1_slh_emerg"),
+        ("s1_confirm_slotHashPQ", "slh", "slotHashPQ", 1, AUTH_KIND_ALL_ORIGINAL, 0, "confirm_swap"),
         # Scenario 2: stolen emergency key -> attacker freezes & proposes, owner cancels, unfreezes, rotates
-        ("s2_freeze1_emerg1", "slh", "emergency1", 0, 0, "freeze_1"),
-        ("s2_propose_attacker_emerg1", "slh", "emergency1", 0, 1, "propose_slot1_attacker_slh"),
-        ("s2_cancel_mldsa1", "mldsa", "mldsaKey1", 0, 2, "cancel_swap"),
-        ("s2_unfreeze1_mldsa1", "mldsa", "mldsaKey1", 0, 3, "unfreeze_1"),
-        ("s2_rotate_emerg2_mldsa1", "mldsa", "mldsaKey1", 0, 4, "rotate_emerg2"),
-        ("s2_old_emerg1_freeze_rejected", "slh", "emergency1", 0, 5, "freeze_1"),
+        ("s2_freeze1_emerg1", "slh", "emergency1", 0, AUTH_KIND_EMERGENCY, 0, "freeze_1_emerg"),
+        (
+            "s2_propose_attacker_emerg1",
+            "slh",
+            "emergency1",
+            0,
+            AUTH_KIND_EMERGENCY,
+            1,
+            "propose_slot1_attacker_slh_emerg",
+        ),
+        ("s2_cancel_mldsa1", "mldsa", "mldsaKey1", 0, AUTH_KIND_ALL_ORIGINAL, 0, "cancel_swap"),
+        ("s2_unfreeze1_mldsa1", "mldsa", "mldsaKey1", 0, AUTH_KIND_ALL_ORIGINAL, 1, "unfreeze_1"),
+        ("s2_rotate_emerg2_mldsa1", "mldsa", "mldsaKey1", 0, AUTH_KIND_ALL_ORIGINAL, 2, "rotate_emerg2"),
+        ("s2_old_emerg1_freeze_rejected", "slh", "emergency1", 0, AUTH_KIND_EMERGENCY, 2, "freeze_1_emerg"),
         # Scenario 3: stolen emergency key + missed timelock -> execute, 2nd propose blocked (S3), revert, rotate
-        ("s3_propose_attacker_emerg1", "slh", "emergency1", 0, 0, "propose_slot1_attacker_slh"),
-        ("s3_second_propose_emerg1", "slh", "emergency1", 1, 1, "propose_slot0_attacker_mldsa2"),
-        ("s3_revert_mldsa1", "mldsa", "mldsaKey1", 1, 1, "revert_swap"),
-        ("s3_rotate_emerg2_mldsa1", "mldsa", "mldsaKey1", 2, 2, "rotate_emerg2"),
+        (
+            "s3_propose_attacker_emerg1",
+            "slh",
+            "emergency1",
+            0,
+            AUTH_KIND_EMERGENCY,
+            0,
+            "propose_slot1_attacker_slh_emerg",
+        ),
+        (
+            "s3_second_propose_emerg1",
+            "slh",
+            "emergency1",
+            1,
+            AUTH_KIND_EMERGENCY,
+            1,
+            "propose_slot0_attacker_mldsa2_emerg",
+        ),
+        ("s3_revert_mldsa1", "mldsa", "mldsaKey1", 1, AUTH_KIND_ALL_ORIGINAL, 0, "revert_swap"),
+        ("s3_rotate_emerg2_mldsa1", "mldsa", "mldsaKey1", 2, AUTH_KIND_ALL_ORIGINAL, 1, "rotate_emerg2"),
+        ("s3_old_emerg1_freeze_rejected", "slh", "emergency1", 2, AUTH_KIND_EMERGENCY, 1, "freeze_1_emerg"),
         # Scenario 4: compromised lattice attacker cannot cancel or unfreeze legitimate swap (S5)
-        ("s4_freeze1_emerg1", "slh", "emergency1", 0, 0, "freeze_1"),
-        ("s4_propose_slot1_slh_emerg1", "slh", "emergency1", 0, 1, "propose_slot1_slh"),
-        ("s4_attacker_cancel_mldsa1", "mldsa", "mldsaKey1", 0, 2, "cancel_swap"),
-        ("s4_attacker_unfreeze_mldsa1", "mldsa", "mldsaKey1", 0, 2, "unfreeze_1"),
+        ("s4_freeze1_emerg1", "slh", "emergency1", 0, AUTH_KIND_EMERGENCY, 0, "freeze_1_emerg"),
+        ("s4_propose_slot1_slh_emerg1", "slh", "emergency1", 0, AUTH_KIND_EMERGENCY, 1, "propose_slot1_slh_emerg"),
+        ("s4_attacker_cancel_mldsa1", "mldsa", "mldsaKey1", 0, AUTH_KIND_ALL_ORIGINAL, 0, "cancel_swap"),
+        ("s4_attacker_unfreeze_mldsa1", "mldsa", "mldsaKey1", 0, AUTH_KIND_ALL_ORIGINAL, 0, "unfreeze_1"),
         # Scenario 5: Q-Day retire classical -> owner proposes swapping slot 0 ECDSA -> SLH-DSA
-        ("s5_propose_retire_ecc_mldsa1", "mldsa", "mldsaKey1", 0, 0, "propose_slot0_slh"),
+        ("s5_propose_retire_ecc_mldsa1", "mldsa", "mldsaKey1", 0, AUTH_KIND_ALL_ORIGINAL, 0, "propose_slot0_slh_all"),
     ]
+
+    # Validate upfront uniqueness of all control_specs names across BOTH algorithms before building b4_in/b5_in.
+    seen_control_names: set[str] = set()
+    for spec in control_specs:
+        vec_name = spec[0]
+        if vec_name in seen_control_names:
+            raise ValueError(f"Duplicate control_specs vector name across algorithms: {vec_name}")
+        seen_control_names.add(vec_name)
 
     # Pass 4: EntryPoint userOpHashes, ControlAction struct hashes, final ERC-1271 digests.
     b4_in: Dict[str, bytes] = {
@@ -635,11 +679,12 @@ def scenario_requests(
     }
     for name in userop_specs:
         b4_in[f"uo_hash_{name}"] = b"\x19\x01" + b2["ep_domain"] + b3[f"uo_struct_{name}"]
-    for vec_name, _, _, epoch, nonce, action_key in control_specs:
+    for vec_name, _, _, epoch, auth_kind, nonce, action_key in control_specs:
         b4_in[f"ctrl_struct_{vec_name}"] = (
             b1["control_action_typehash"]
             + _abi_address(addr_account)
             + _abi_uint(epoch)
+            + _abi_uint(auth_kind)
             + _abi_uint(nonce)
             + action_hashes[action_key]
         )
@@ -654,7 +699,7 @@ def scenario_requests(
             + _abi_uint(epoch)
             + b4[f"uo_hash_{name}"]
         )
-    for vec_name, _, _, _, _, _ in control_specs:
+    for vec_name, _, _, _, _, _, _ in control_specs:
         b5_in[f"ctrl_digest_{vec_name}"] = b"\x19\x01" + b2["val_domain"] + b4[f"ctrl_struct_{vec_name}"]
     b5 = keccak256_batch(b5_in)
 
@@ -717,7 +762,7 @@ def scenario_requests(
         },
     ]
 
-    for vec_name, algo, key_name, _, _, _ in control_specs:
+    for vec_name, algo, key_name, _, _, _, _ in control_specs:
         req = {
             "name": vec_name,
             "key": key_name,

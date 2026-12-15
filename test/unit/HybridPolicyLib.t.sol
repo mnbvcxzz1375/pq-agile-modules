@@ -23,6 +23,10 @@ contract HybridPolicyLibHarness {
         return HybridPolicyLib.MIN_TIMELOCK_DELAY;
     }
 
+    function maxTimelockDelay() external pure returns (uint64) {
+        return HybridPolicyLib.MAX_TIMELOCK_DELAY;
+    }
+
     function assumptionClass(IHybridAgileValidator.AlgoFamily family)
         external
         pure
@@ -44,6 +48,13 @@ contract HybridPolicyLibHarness {
         pure
     {
         HybridPolicyLib.validateEmergencyConfig(emergencySigner, family);
+    }
+
+    function validateEmergencyDistinctFromSlots(
+        IHybridAgileValidator.SlotConfig[] memory slots,
+        bytes memory emergencySigner
+    ) external pure {
+        HybridPolicyLib.validateEmergencyDistinctFromSlots(slots, emergencySigner);
     }
 
     function validateSlotSet(IHybridAgileValidator.SlotConfig[] memory slots, bool classicalRetired) external pure {
@@ -128,6 +139,7 @@ contract HybridPolicyLibTest is Test {
         assertEq(harness.maxSlots(), 4);
         assertEq(harness.defaultTimelockDelay(), 48 hours);
         assertEq(harness.minTimelockDelay(), 1 hours);
+        assertEq(harness.maxTimelockDelay(), 30 days);
     }
 
     function test_assumptionClassMapping() public view {
@@ -582,6 +594,29 @@ contract HybridPolicyLibTest is Test {
     // Timelock Delay Validation & Resolution + Helpers
     // -------------------------------------------------------------------------
 
+    function test_validateEmergencyDistinctFromSlots_rejectsMatchingSlot() public {
+        IHybridAgileValidator.SlotConfig[] memory slots = new IHybridAgileValidator.SlotConfig[](2);
+        slots[0] = _eccSlot(EOA_1, address(0), bytes32(0));
+        slots[1] = _pqSlot(
+            SLHDSA_ADAPTER,
+            keccak256("slh-slot-1"),
+            address(0),
+            bytes32(0),
+            IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+        );
+
+        // Distinct emergency signer passes
+        harness.validateEmergencyDistinctFromSlots(slots, _erc7913Signer(SLHDSA_ADAPTER, keccak256("emerg-distinct")));
+
+        // Matching slot 0 reverts EmergencySignerMatchesSlot(0)
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.EmergencySignerMatchesSlot.selector, uint8(0)));
+        harness.validateEmergencyDistinctFromSlots(slots, slots[0].signer);
+
+        // Matching slot 1 reverts EmergencySignerMatchesSlot(1)
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.EmergencySignerMatchesSlot.selector, uint8(1)));
+        harness.validateEmergencyDistinctFromSlots(slots, slots[1].signer);
+    }
+
     function test_timelockDelay_validationAndResolution() public {
         // validateTimelockDelay rejects < 1 hour (including 0)
         vm.expectRevert(
@@ -596,15 +631,30 @@ contract HybridPolicyLibTest is Test {
         );
         harness.validateTimelockDelay(1 hours - 1);
 
-        // validateTimelockDelay accepts >= 1 hour
+        // validateTimelockDelay rejects > 30 days
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.TimelockDelayTooLong.selector, uint64(30 days + 1), uint64(30 days)
+            )
+        );
+        harness.validateTimelockDelay(30 days + 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.TimelockDelayTooLong.selector, type(uint64).max, uint64(30 days)
+            )
+        );
+        harness.validateTimelockDelay(type(uint64).max);
+
+        // validateTimelockDelay accepts [1 hours, 30 days]
         harness.validateTimelockDelay(1 hours);
         harness.validateTimelockDelay(48 hours);
-        harness.validateTimelockDelay(type(uint64).max);
+        harness.validateTimelockDelay(30 days);
 
         // resolveTimelockDelay maps 0 -> DEFAULT_TIMELOCK_DELAY (48 hours)
         assertEq(harness.resolveTimelockDelay(0), 48 hours);
 
-        // resolveTimelockDelay rejects 0 < delay < 1 hour
+        // resolveTimelockDelay rejects 0 < delay < 1 hour and delay > 30 days
         vm.expectRevert(
             abi.encodeWithSelector(IHybridAgileValidator.TimelockDelayTooShort.selector, uint64(1), uint64(1 hours))
         );
@@ -617,9 +667,17 @@ contract HybridPolicyLibTest is Test {
         );
         harness.resolveTimelockDelay(1 hours - 1);
 
-        // resolveTimelockDelay passes through valid >= 1 hour values
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.TimelockDelayTooLong.selector, uint64(30 days + 1), uint64(30 days)
+            )
+        );
+        harness.resolveTimelockDelay(30 days + 1);
+
+        // resolveTimelockDelay passes through valid [1 hours, 30 days] values
         assertEq(harness.resolveTimelockDelay(1 hours), 1 hours);
         assertEq(harness.resolveTimelockDelay(72 hours), 72 hours);
+        assertEq(harness.resolveTimelockDelay(30 days), 30 days);
     }
 
     function test_hasClassicalSlot_edgeCases() public view {
@@ -652,6 +710,16 @@ contract HybridPolicyLibTest is Test {
                 );
                 harness.resolveTimelockDelay(delay);
             }
+        } else if (delay > 30 days) {
+            vm.expectRevert(
+                abi.encodeWithSelector(IHybridAgileValidator.TimelockDelayTooLong.selector, delay, uint64(30 days))
+            );
+            harness.validateTimelockDelay(delay);
+
+            vm.expectRevert(
+                abi.encodeWithSelector(IHybridAgileValidator.TimelockDelayTooLong.selector, delay, uint64(30 days))
+            );
+            harness.resolveTimelockDelay(delay);
         } else {
             harness.validateTimelockDelay(delay);
             assertEq(harness.resolveTimelockDelay(delay), delay);

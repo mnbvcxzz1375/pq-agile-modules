@@ -166,6 +166,14 @@ contract ControlPlaneTest is Test {
         return validator.isValidSignatureWithSender(dappSender, msgHash, sig);
     }
 
+    function _emergDigest(address account, bytes32 actionHash) internal view returns (bytes32) {
+        return validator.controlDigest(account, IHybridAgileValidator.AuthKind.EMERGENCY, actionHash);
+    }
+
+    function _ownerDigest(address account, bytes32 actionHash) internal view returns (bytes32) {
+        return validator.controlDigest(account, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, actionHash);
+    }
+
     // -------------------------------------------------------------------------
     // 1. Freeze & Unfreeze Auth Rules and S1 Daily Tx Blocking
     // -------------------------------------------------------------------------
@@ -179,7 +187,8 @@ contract ControlPlaneTest is Test {
         assertEq(_validateDaily1271(accountA, msgHash, eccPk, mldsaPk), ERC1271_MAGIC);
 
         // Emergency key freezes slot 1 immediately via relayer
-        bytes32 freezeDigest = validator.controlDigest(accountA, validator.actionHashFreeze(1));
+        bytes32 freezeDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
         bytes memory emergSig = _signRaw(emergencyPk, freezeDigest);
 
         vm.expectEmit(true, true, false, true, address(validator));
@@ -188,14 +197,16 @@ contract ControlPlaneTest is Test {
         validator.freeze(accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, emergSig);
 
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
-        assertEq(validator.getPolicy(accountA).controlNonce, 1);
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 1);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 0);
 
         // Daily validateUserOp and ERC-1271 immediately fail while any slot is FROZEN (S1)
         assertEq(_validateDailyUserOp(accountA, opHash, eccPk, mldsaPk), ERC4337Utils.SIG_VALIDATION_FAILED);
         assertEq(_validateDaily1271(accountA, msgHash, eccPk, mldsaPk), ERC1271_INVALID);
 
         // Freezing an already frozen slot reverts
-        bytes32 freezeAgainDigest = validator.controlDigest(accountA, validator.actionHashFreeze(1));
+        bytes32 freezeAgainDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
         vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.SlotAlreadyFrozen.selector, uint8(1)));
         validator.freeze(
             accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, freezeAgainDigest)
@@ -212,7 +223,7 @@ contract ControlPlaneTest is Test {
         validator.unfreeze(accountA, 0, "");
 
         // Emergency key CANNOT unfreeze (S3) - neither raw sig nor wrapped array
-        bytes32 unfreezeDigest = validator.controlDigest(accountA, validator.actionHashUnfreeze(1));
+        bytes32 unfreezeDigest = _ownerDigest(accountA, validator.actionHashUnfreeze(1));
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.unfreeze(accountA, 1, _signRaw(emergencyPk, unfreezeDigest));
 
@@ -238,14 +249,16 @@ contract ControlPlaneTest is Test {
         validator.unfreeze(accountA, 1, _signPair(unfreezeDigest, eccPk, mldsaPk));
 
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.ACTIVE));
-        assertEq(validator.getPolicy(accountA).controlNonce, 2);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 1);
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 1);
 
         // Daily tx & ERC-1271 restored
         assertEq(_validateDailyUserOp(accountA, opHash, eccPk, mldsaPk), ERC4337Utils.SIG_VALIDATION_SUCCESS);
         assertEq(_validateDaily1271(accountA, msgHash, eccPk, mldsaPk), ERC1271_MAGIC);
 
         // ALL_ORIGINAL explicit signature can also freeze a slot
-        bytes32 ownerFreezeDigest = validator.controlDigest(accountA, validator.actionHashFreeze(0));
+        bytes32 ownerFreezeDigest =
+            _ownerDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL));
         vm.expectEmit(true, true, false, true, address(validator));
         emit IHybridAgileValidator.SlotFrozen(accountA, 0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL);
         validator.freeze(
@@ -271,7 +284,9 @@ contract ControlPlaneTest is Test {
         // Owner proposes swapping Slot 1 (ML-DSA) -> SLH-DSA
         IHybridAgileValidator.SlotConfig memory newSlhSlot =
             _pqSlot(slhSigner, bytes12("slh-slot-new"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
-        bytes32 proposeDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, newSlhSlot));
+        bytes32 proposeDigest = _ownerDigest(
+            accountA, validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
         // Safe: test timestamp is 1.7e9 + 48h, well within uint64.
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 expectedExecAfter = uint64(vm.getBlockTimestamp() + 48 hours);
@@ -296,7 +311,9 @@ contract ControlPlaneTest is Test {
         assertFalse(pol.pendingSwap.byEmergency);
 
         // Second proposeSwap while pending reverts
-        bytes32 secondPropDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, newSlhSlot));
+        bytes32 secondPropDigest = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.expectRevert(IHybridAgileValidator.SwapAlreadyPending.selector);
         validator.proposeSwap(
             accountA, 1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, secondPropDigest)
@@ -346,7 +363,8 @@ contract ControlPlaneTest is Test {
         vm.prank(accountA);
         validator.proposeSwap(accountA, 1, falconSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
 
-        bytes32 frzDigest = validator.controlDigest(accountA, validator.actionHashFreeze(1));
+        bytes32 frzDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
         validator.freeze(accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, frzDigest));
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
 
@@ -374,7 +392,9 @@ contract ControlPlaneTest is Test {
         // Owner swap proposed while slot is ALREADY FROZEN also preserves FROZEN status on executeSwap
         IHybridAgileValidator.SlotConfig memory mldsaSlot2 =
             _pqSlot(mldsaSigner, bytes12("mldsa-owner2"), IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA);
-        bytes32 propFrozenDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, mldsaSlot2));
+        bytes32 propFrozenDigest = _ownerDigest(
+            accountA, validator.actionHashProposeSwap(1, mldsaSlot2, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
         validator.proposeSwap(
             accountA,
             1,
@@ -389,7 +409,7 @@ contract ControlPlaneTest is Test {
         assertEq(validator.getPolicy(accountA).policyEpoch, 3);
 
         // Only explicit unfreeze with all current slots lifts FROZEN and restores daily validation
-        bytes32 unfreezeDigest = validator.controlDigest(accountA, validator.actionHashUnfreeze(1));
+        bytes32 unfreezeDigest = _ownerDigest(accountA, validator.actionHashUnfreeze(1));
         vm.expectEmit(true, true, false, true, address(validator));
         emit IHybridAgileValidator.SlotUnfrozen(accountA, 1);
         validator.unfreeze(accountA, 1, _signPair(unfreezeDigest, eccPk, mldsaPk));
@@ -409,7 +429,9 @@ contract ControlPlaneTest is Test {
 
         IHybridAgileValidator.SlotConfig memory newSlhSlot =
             _pqSlot(slhSigner, bytes12("slh-emerg-sw"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
-        bytes32 propDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, newSlhSlot));
+        bytes32 propDigest = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
 
         vm.prank(relayer);
         validator.proposeSwap(
@@ -440,20 +462,25 @@ contract ControlPlaneTest is Test {
         // Emergency key attempting a 2nd proposeSwap on EITHER slot reverts (S3)
         IHybridAgileValidator.SlotConfig memory falconSlot =
             _pqSlot(falconSigner, bytes12("falcon-s0"), IHybridAgileValidator.AlgoFamily.LATTICE_FALCON);
-        bytes32 secondSwapSlot0 = validator.controlDigest(accountA, validator.actionHashProposeSwap(0, falconSlot));
+        bytes32 secondSwapSlot0 = _emergDigest(
+            accountA, validator.actionHashProposeSwap(0, falconSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
         validator.proposeSwap(
             accountA, 0, falconSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, secondSwapSlot0)
         );
 
-        bytes32 secondSwapSlot1 = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, falconSlot));
+        bytes32 secondSwapSlot1 = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, falconSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
         validator.proposeSwap(
             accountA, 1, falconSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, secondSwapSlot1)
         );
 
         // Emergency key cannot freeze an UNCONFIRMED slot
-        bytes32 freezeUnconf = validator.controlDigest(accountA, validator.actionHashFreeze(1));
+        bytes32 freezeUnconf =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
         vm.expectRevert(
             abi.encodeWithSelector(
                 IHybridAgileValidator.SlotNotActive.selector, uint8(1), IHybridAgileValidator.SlotStatus.UNCONFIRMED
@@ -462,12 +489,13 @@ contract ControlPlaneTest is Test {
         validator.freeze(accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, freezeUnconf));
 
         // ALL_ORIGINAL freeze, rotateEmergencyKey, setTimelockDelay blocked while unconfirmed
-        bytes32 freeze0 = validator.controlDigest(accountA, validator.actionHashFreeze(0));
+        bytes32 freeze0 =
+            _ownerDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL));
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
         validator.freeze(accountA, 0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, _signPair(freeze0, eccPk, slhPk));
 
         bytes memory newEmerg = _erc7913Signer(address(mockVerifier), emergency2SignerAddr, bytes12("slh-emerg-02"));
-        bytes32 rotDigest = validator.controlDigest(
+        bytes32 rotDigest = _ownerDigest(
             accountA, validator.actionHashRotateEmergencyKey(newEmerg, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
         );
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
@@ -475,12 +503,12 @@ contract ControlPlaneTest is Test {
             accountA, newEmerg, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, _signPair(rotDigest, eccPk, slhPk)
         );
 
-        bytes32 delayDigest = validator.controlDigest(accountA, validator.actionHashSetTimelockDelay(72 hours));
+        bytes32 delayDigest = _ownerDigest(accountA, validator.actionHashSetTimelockDelay(72 hours));
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
         validator.setTimelockDelay(accountA, 72 hours, _signPair(delayDigest, eccPk, slhPk));
 
         // confirmSwap rejects old ML-DSA key or emergency key
-        bytes32 confirmDigest = validator.controlDigest(accountA, validator.actionHashConfirmSwap());
+        bytes32 confirmDigest = _ownerDigest(accountA, validator.actionHashConfirmSwap());
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.confirmSwap(accountA, _signPair(confirmDigest, eccPk, mldsaPk));
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
@@ -502,7 +530,9 @@ contract ControlPlaneTest is Test {
         );
 
         // Emergency swap followed by freezing the OTHER slot: confirmSwap still succeeds with FROZEN + UNCONFIRMED
-        bytes32 nextEmergProp = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, falconSlot));
+        bytes32 nextEmergProp = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, falconSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.proposeSwap(
             accountA, 1, falconSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, nextEmergProp)
         );
@@ -512,11 +542,12 @@ contract ControlPlaneTest is Test {
         validator.executeSwap(accountA);
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.UNCONFIRMED));
 
-        bytes32 emergFreeze0 = validator.controlDigest(accountA, validator.actionHashFreeze(0));
+        bytes32 emergFreeze0 =
+            _emergDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY));
         validator.freeze(accountA, 0, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, emergFreeze0));
         assertEq(uint8(validator.getSlot(accountA, 0).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
 
-        bytes32 confirmWithFrozenDigest = validator.controlDigest(accountA, validator.actionHashConfirmSwap());
+        bytes32 confirmWithFrozenDigest = _ownerDigest(accountA, validator.actionHashConfirmSwap());
         validator.confirmSwap(accountA, _signPair(confirmWithFrozenDigest, eccPk, falconPk));
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.ACTIVE));
         assertEq(uint8(validator.getSlot(accountA, 0).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
@@ -530,14 +561,17 @@ contract ControlPlaneTest is Test {
         _installDefault(accountA);
 
         // Attacker with stolen emergency key freezes Slot 1 (ML-DSA)
-        bytes32 freeze1Digest = validator.controlDigest(accountA, validator.actionHashFreeze(1));
+        bytes32 freeze1Digest =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
         validator.freeze(accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, freeze1Digest));
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
 
         // Attacker proposes swapping Slot 0 (ECDSA) -> attacker's SLH-DSA
         IHybridAgileValidator.SlotConfig memory attackerSlot =
             _pqSlot(attackerSlhSigner, bytes12("attacker-slh"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
-        bytes32 prop0Digest = validator.controlDigest(accountA, validator.actionHashProposeSwap(0, attackerSlot));
+        bytes32 prop0Digest = _emergDigest(
+            accountA, validator.actionHashProposeSwap(0, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.proposeSwap(
             accountA, 0, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, prop0Digest)
         );
@@ -562,21 +596,23 @@ contract ControlPlaneTest is Test {
         );
 
         // Attacker cannot confirmSwap without owner's ML-DSA key
-        bytes32 confDigest = validator.controlDigest(accountA, validator.actionHashConfirmSwap());
+        bytes32 confDigest = _ownerDigest(accountA, validator.actionHashConfirmSwap());
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.confirmSwap(accountA, _signPair(confDigest, attackerSlhPk, emergencyPk));
 
         // Attacker cannot propose a 2nd swap on Slot 1 (S3)
         IHybridAgileValidator.SlotConfig memory attackerSlot2 =
             _pqSlot(falconSigner, bytes12("attacker-fal"), IHybridAgileValidator.AlgoFamily.LATTICE_FALCON);
-        bytes32 prop1Digest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, attackerSlot2));
+        bytes32 prop1Digest = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, attackerSlot2, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
         validator.proposeSwap(
             accountA, 1, attackerSlot2, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, prop1Digest)
         );
 
         // Attacker's new key + owner's ML-DSA cannot call revertSwap (needs replaced original ECDSA!)
-        bytes32 revertDigest = validator.controlDigest(accountA, validator.actionHashRevertSwap());
+        bytes32 revertDigest = _ownerDigest(accountA, validator.actionHashRevertSwap());
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.revertSwap(accountA, _signPair(revertDigest, attackerSlhPk, mldsaPk));
 
@@ -605,14 +641,14 @@ contract ControlPlaneTest is Test {
         );
 
         // Owner unfreezes Slot 1 using original (ECDSA + frozen ML-DSA)
-        bytes32 unfreeze1Digest = validator.controlDigest(accountA, validator.actionHashUnfreeze(1));
+        bytes32 unfreeze1Digest = _ownerDigest(accountA, validator.actionHashUnfreeze(1));
         validator.unfreeze(accountA, 1, _signPair(unfreeze1Digest, eccPk, mldsaPk));
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.ACTIVE));
 
         // Owner rotates compromised emergency key to emergency2
         bytes memory newEmergSigner =
             _erc7913Signer(address(mockVerifier), emergency2SignerAddr, bytes12("slh-emerg-02"));
-        bytes32 rotDigest = validator.controlDigest(
+        bytes32 rotDigest = _ownerDigest(
             accountA,
             validator.actionHashRotateEmergencyKey(newEmergSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
         );
@@ -625,7 +661,8 @@ contract ControlPlaneTest is Test {
         );
 
         // Old stolen emergency key is immediately rejected
-        bytes32 stolenFreezeDigest = validator.controlDigest(accountA, validator.actionHashFreeze(0));
+        bytes32 stolenFreezeDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY));
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.freeze(
             accountA, 0, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, stolenFreezeDigest)
@@ -650,17 +687,20 @@ contract ControlPlaneTest is Test {
         validator.cancelSwap(accountA, "");
 
         // Emergency freezes Slot 1 AND proposes swapping Slot 1 -> SLH-DSA
-        bytes32 freezeDigest = validator.controlDigest(accountA, validator.actionHashFreeze(1));
+        bytes32 freezeDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
         validator.freeze(accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, freezeDigest));
 
         IHybridAgileValidator.SlotConfig memory newSlhSlot =
             _pqSlot(slhSigner, bytes12("slh-cancel-t"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
-        bytes32 propDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, newSlhSlot));
+        bytes32 propDigest = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.proposeSwap(
             accountA, 1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, propDigest)
         );
 
-        bytes32 cancelDigest = validator.controlDigest(accountA, validator.actionHashCancelSwap());
+        bytes32 cancelDigest = _ownerDigest(accountA, validator.actionHashCancelSwap());
 
         // Emergency key CANNOT cancel (S3)
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
@@ -701,7 +741,9 @@ contract ControlPlaneTest is Test {
 
         IHybridAgileValidator.SlotConfig memory slhSlot =
             _pqSlot(slhSigner, bytes12("slh-qday-a"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
-        bytes32 propA = validator.controlDigest(accountA, validator.actionHashProposeSwap(0, slhSlot));
+        bytes32 propA = _ownerDigest(
+            accountA, validator.actionHashProposeSwap(0, slhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
         validator.proposeSwap(
             accountA, 0, slhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, _signPair(propA, eccPk, mldsaPk)
         );
@@ -718,7 +760,9 @@ contract ControlPlaneTest is Test {
 
         // Proposing swap back to CLASSICAL_ECC reverts with ClassicalRetired (S6)
         IHybridAgileValidator.SlotConfig memory eccAgain = _eccSlot(ecc2Signer);
-        bytes32 propBack = validator.controlDigest(accountA, validator.actionHashProposeSwap(0, eccAgain));
+        bytes32 propBack = _ownerDigest(
+            accountA, validator.actionHashProposeSwap(0, eccAgain, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
         vm.expectRevert(IHybridAgileValidator.ClassicalRetired.selector);
         validator.proposeSwap(
             accountA, 0, eccAgain, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, _signPair(propBack, slhPk, mldsaPk)
@@ -762,7 +806,9 @@ contract ControlPlaneTest is Test {
 
         IHybridAgileValidator.SlotConfig memory slhSlotB =
             _pqSlot(slhSigner, bytes12("slh-qday-b"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
-        bytes32 propB = validator.controlDigest(accountB, validator.actionHashProposeSwap(0, slhSlotB));
+        bytes32 propB = _emergDigest(
+            accountB, validator.actionHashProposeSwap(0, slhSlotB, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.proposeSwap(
             accountB, 0, slhSlotB, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, propB)
         );
@@ -774,7 +820,7 @@ contract ControlPlaneTest is Test {
         assertTrue(validator.getPolicy(accountB).unconfirmed.active);
 
         // confirmSwap latches classicalRetired == true and emits ClassicalPermanentlyRetired + SwapConfirmed(..., true)
-        bytes32 confirmB = validator.controlDigest(accountB, validator.actionHashConfirmSwap());
+        bytes32 confirmB = _ownerDigest(accountB, validator.actionHashConfirmSwap());
         vm.expectEmit(true, false, false, true, address(validator));
         emit IHybridAgileValidator.ClassicalPermanentlyRetired(accountB, 1);
         vm.expectEmit(true, true, false, true, address(validator));
@@ -817,7 +863,7 @@ contract ControlPlaneTest is Test {
         validator.setTimelockDelay(accountA, 1 hours - 1, "");
 
         // Lengthen 48h -> 72h applies immediately
-        bytes32 lengthenDigest = validator.controlDigest(accountA, validator.actionHashSetTimelockDelay(72 hours));
+        bytes32 lengthenDigest = _ownerDigest(accountA, validator.actionHashSetTimelockDelay(72 hours));
         vm.expectEmit(true, false, false, true, address(validator));
         emit IHybridAgileValidator.TimelockDelayUpdated(accountA, 48 hours, 72 hours);
         validator.setTimelockDelay(accountA, 72 hours, _signPair(lengthenDigest, eccPk, mldsaPk));
@@ -830,7 +876,7 @@ contract ControlPlaneTest is Test {
         // Safe: test timestamp is ~1.7e9 + 72h, well within uint64.
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 expectedExecAfter = uint64(vm.getBlockTimestamp() + 72 hours);
-        bytes32 shortenDigest = validator.controlDigest(accountA, validator.actionHashSetTimelockDelay(24 hours));
+        bytes32 shortenDigest = _ownerDigest(accountA, validator.actionHashSetTimelockDelay(24 hours));
         vm.expectEmit(true, false, false, true, address(validator));
         emit IHybridAgileValidator.TimelockDelayProposed(accountA, 24 hours, expectedExecAfter);
         validator.setTimelockDelay(accountA, 24 hours, _signPair(shortenDigest, eccPk, mldsaPk));
@@ -924,7 +970,7 @@ contract ControlPlaneTest is Test {
         validator.cancelSwap(accountA, "");
 
         // Passing explicit signatures from accountA still succeeds on cancelSwap
-        bytes32 cancelDigest = validator.controlDigest(accountA, validator.actionHashCancelSwap());
+        bytes32 cancelDigest = _ownerDigest(accountA, validator.actionHashCancelSwap());
         vm.prank(accountA);
         validator.cancelSwap(accountA, _signPair(cancelDigest, eccPk, mldsaPk));
         assertFalse(validator.getPolicy(accountA).pendingSwap.active);
@@ -961,7 +1007,9 @@ contract ControlPlaneTest is Test {
         validator.setTimelockDelay(accountA, 72 hours, "");
 
         // --- Transition to UNCONFIRMED via new emergency key ---
-        bytes32 emergPropDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, newSlhSlot));
+        bytes32 emergPropDigest = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.proposeSwap(
             accountA, 1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergency2Pk, emergPropDigest)
         );
@@ -1000,8 +1048,9 @@ contract ControlPlaneTest is Test {
         _installDefault(accountA);
         _installDefault(accountB);
 
-        // Sign freeze(0) for accountA at nonce 0
-        bytes32 freeze0Digest = validator.controlDigest(accountA, validator.actionHashFreeze(0));
+        // Sign freeze(0, EMERGENCY) for accountA at emergencyNonce 0
+        bytes32 freeze0Digest =
+            _emergDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY));
         bytes memory freeze0Sig = _signRaw(emergencyPk, freeze0Digest);
 
         // Cross-account replay on accountB (identical keys!) reverts
@@ -1012,16 +1061,18 @@ contract ControlPlaneTest is Test {
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.freeze(accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, freeze0Sig);
 
-        // First execution succeeds and increments controlNonce 0 -> 1
+        // First execution succeeds and increments emergencyNonce 0 -> 1 (ownerNonce stays 0)
         validator.freeze(accountA, 0, IHybridAgileValidator.AuthKind.EMERGENCY, freeze0Sig);
-        assertEq(validator.getPolicy(accountA).controlNonce, 1);
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 1);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 0);
 
-        // Unfreeze slot 0 (controlNonce 1 -> 2)
-        bytes32 unfreeze0Digest = validator.controlDigest(accountA, validator.actionHashUnfreeze(0));
+        // Unfreeze slot 0 (ownerNonce 0 -> 1, emergencyNonce stays 1)
+        bytes32 unfreeze0Digest = _ownerDigest(accountA, validator.actionHashUnfreeze(0));
         validator.unfreeze(accountA, 0, _signPair(unfreeze0Digest, eccPk, mldsaPk));
-        assertEq(validator.getPolicy(accountA).controlNonce, 2);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 1);
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 1);
 
-        // Replaying the original freeze(0) signature from nonce 0 reverts
+        // Replaying the original freeze(0) signature from emergencyNonce 0 reverts
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.freeze(accountA, 0, IHybridAgileValidator.AuthKind.EMERGENCY, freeze0Sig);
 
@@ -1030,17 +1081,21 @@ contract ControlPlaneTest is Test {
             _pqSlot(slhSigner, bytes12("slh-replay"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
         vm.prank(accountA);
         validator.proposeSwap(accountA, 1, newSlhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+        assertEq(validator.getPolicy(accountA).ownerNonce, 2);
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 1);
 
-        // Sign freeze(0) at current (epoch = 0, nonce = 3) before executeSwap
-        bytes32 preEpochDigest = validator.controlDigest(accountA, validator.actionHashFreeze(0));
+        // Sign freeze(0) at current (epoch = 0, emergencyNonce = 1) before executeSwap
+        bytes32 preEpochDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY));
         bytes memory preEpochSig = _signRaw(emergencyPk, preEpochDigest);
 
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         validator.executeSwap(accountA);
         assertEq(validator.getPolicy(accountA).policyEpoch, 1);
-        assertEq(validator.getPolicy(accountA).controlNonce, 3);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 2);
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 1);
 
-        // Even though controlNonce is still 3, policyEpoch changed 0 -> 1 so preEpochSig reverts!
+        // Even though emergencyNonce is still 1, policyEpoch changed 0 -> 1 so preEpochSig reverts!
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.freeze(accountA, 0, IHybridAgileValidator.AuthKind.EMERGENCY, preEpochSig);
     }
@@ -1060,22 +1115,32 @@ contract ControlPlaneTest is Test {
         });
         bytes memory sampleEmerg = _erc7913Signer(address(mockVerifier), emergency2SignerAddr, bytes12("canon-emrg-1"));
 
-        assertEq(validator.actionHashFreeze(1), keccak256(abi.encode(keccak256("Freeze(uint8 slotIndex)"), uint8(1))));
+        assertEq(
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY),
+            keccak256(
+                abi.encode(
+                    keccak256("Freeze(uint8 slotIndex,uint8 auth)"),
+                    uint8(1),
+                    uint8(IHybridAgileValidator.AuthKind.EMERGENCY)
+                )
+            )
+        );
         assertEq(
             validator.actionHashUnfreeze(2), keccak256(abi.encode(keccak256("Unfreeze(uint8 slotIndex)"), uint8(2)))
         );
         assertEq(
-            validator.actionHashProposeSwap(1, sampleSlot),
+            validator.actionHashProposeSwap(1, sampleSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL),
             keccak256(
                 abi.encode(
                     keccak256(
-                        "ProposeSwap(uint8 slotIndex,bytes32 signerHash,address frameVerifier,bytes32 frameKey,uint8 family)"
+                        "ProposeSwap(uint8 slotIndex,bytes32 signerHash,address frameVerifier,bytes32 frameKey,uint8 family,uint8 auth)"
                     ),
                     uint8(1),
                     keccak256(sampleSlot.signer),
                     sampleSlot.frameVerifier,
                     sampleSlot.frameKey,
-                    uint8(sampleSlot.family)
+                    uint8(sampleSlot.family),
+                    uint8(IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
                 )
             )
         );
@@ -1097,27 +1162,48 @@ contract ControlPlaneTest is Test {
             keccak256(abi.encode(keccak256("SetTimelockDelay(uint64 newDelay)"), uint64(72 hours)))
         );
 
-        // Verify controlDigest incorporates updated policyEpoch & controlNonce
+        // Verify controlDigest incorporates policyEpoch, authKind, and independent ownerNonce/emergencyNonce
         vm.prank(accountA);
-        validator.setTimelockDelay(accountA, 72 hours, ""); // controlNonce -> 1
-        bytes32 ah = validator.actionHashFreeze(0);
-        bytes32 expectedStruct = keccak256(
+        validator.setTimelockDelay(accountA, 72 hours, ""); // ownerNonce -> 1, emergencyNonce stays 0
+        bytes32 ahOwner = validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL);
+        bytes32 expectedOwnerStruct = keccak256(
             abi.encode(
-                keccak256("ControlAction(address account,uint64 policyEpoch,uint64 controlNonce,bytes32 actionHash)"),
+                keccak256(
+                    "ControlAction(address account,uint64 policyEpoch,uint8 authKind,uint64 nonce,bytes32 actionHash)"
+                ),
                 accountA,
                 uint64(0),
+                uint8(IHybridAgileValidator.AuthKind.ALL_ORIGINAL),
                 uint64(1),
-                ah
+                ahOwner
             )
         );
         assertEq(
-            validator.controlDigest(accountA, ah),
-            MessageHashUtils.toTypedDataHash(validator.domainSeparator(), expectedStruct)
+            validator.controlDigest(accountA, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, ahOwner),
+            MessageHashUtils.toTypedDataHash(validator.domainSeparator(), expectedOwnerStruct)
+        );
+
+        bytes32 ahEmerg = validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY);
+        bytes32 expectedEmergStruct = keccak256(
+            abi.encode(
+                keccak256(
+                    "ControlAction(address account,uint64 policyEpoch,uint8 authKind,uint64 nonce,bytes32 actionHash)"
+                ),
+                accountA,
+                uint64(0),
+                uint8(IHybridAgileValidator.AuthKind.EMERGENCY),
+                uint64(0),
+                ahEmerg
+            )
+        );
+        assertEq(
+            validator.controlDigest(accountA, IHybridAgileValidator.AuthKind.EMERGENCY, ahEmerg),
+            MessageHashUtils.toTypedDataHash(validator.domainSeparator(), expectedEmergStruct)
         );
     }
 
     // -------------------------------------------------------------------------
-    // 11. uint64 Timelock Overflow Guard (Task 4 Review Note)
+    // 11. MAX_TIMELOCK_DELAY (30 days) & uint64 Timelock Overflow Guard
     // -------------------------------------------------------------------------
 
     function test_timelockOverflow_revertsCleanly() public {
@@ -1126,30 +1212,32 @@ contract ControlPlaneTest is Test {
         IHybridAgileValidator.SlotConfig memory newSlhSlot =
             _pqSlot(slhSigner, bytes12("slh-ovf"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
 
-        // Case 1: lengthening to an overflowing uint64 delay (type(uint64).max or maxSafe + 1) reverts cleanly
-        uint256 nowTs = vm.getBlockTimestamp();
+        // Case 1: lengthening above MAX_TIMELOCK_DELAY (30 days) reverts TimelockDelayTooLong
         vm.expectRevert(
-            abi.encodeWithSelector(IHybridAgileValidator.TimelockOverflow.selector, nowTs, type(uint64).max)
+            abi.encodeWithSelector(
+                IHybridAgileValidator.TimelockDelayTooLong.selector, uint64(30 days + 1), uint64(30 days)
+            )
+        );
+        vm.prank(accountA);
+        validator.setTimelockDelay(accountA, 30 days + 1, "");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.TimelockDelayTooLong.selector, type(uint64).max, uint64(30 days)
+            )
         );
         vm.prank(accountA);
         validator.setTimelockDelay(accountA, type(uint64).max, "");
 
-        // Safe: nowTs == 1_700_000_000 > 0, so (type(uint64).max - nowTs) + 1 fits in uint64.
-        // forge-lint: disable-next-line(unsafe-typecast)
-        uint64 minOverflowDelay = uint64(uint256(type(uint64).max) - nowTs + 1);
-        vm.expectRevert(
-            abi.encodeWithSelector(IHybridAgileValidator.TimelockOverflow.selector, nowTs, minOverflowDelay)
-        );
+        // Exact MAX_TIMELOCK_DELAY (30 days) succeeds and normal swaps remain functional
         vm.prank(accountA);
-        validator.setTimelockDelay(accountA, minOverflowDelay, "");
-
-        // Account timelock remains unbricked at 48 hours and normal swaps still work
-        assertEq(validator.getPolicy(accountA).timelockDelay, 48 hours);
+        validator.setTimelockDelay(accountA, 30 days, "");
+        assertEq(validator.getPolicy(accountA).timelockDelay, 30 days);
         vm.prank(accountA);
         validator.proposeSwap(accountA, 1, newSlhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
         assertTrue(validator.getPolicy(accountA).pendingSwap.active);
 
-        // Case 2: normal timelockDelay (48 hours), but vm.getBlockTimestamp() near type(uint64).max
+        // Case 2: normal timelockDelay (48 hours), but block.timestamp near or above type(uint64).max
         _installDefault(accountB);
         uint256 nearMax = uint256(type(uint64).max) - 10;
         vm.warp(nearMax);
@@ -1171,6 +1259,16 @@ contract ControlPlaneTest is Test {
         );
         vm.prank(accountB);
         validator.setTimelockDelay(accountB, 72 hours, "");
+
+        // Case 3: onInstall also guards against uint64 overflow when block.timestamp > type(uint64).max
+        uint256 beyondUint64 = uint256(type(uint64).max) + 100;
+        vm.warp(beyondUint64);
+        address lateAccount = makeAddr("lateAccount");
+        vm.expectRevert(
+            abi.encodeWithSelector(IHybridAgileValidator.TimelockOverflow.selector, beyondUint64, uint64(48 hours))
+        );
+        vm.prank(lateAccount);
+        validator.onInstall(abi.encode(_defaultInitConfig(0)));
     }
 
     // -------------------------------------------------------------------------
@@ -1191,7 +1289,8 @@ contract ControlPlaneTest is Test {
         IHybridAgileValidator.PolicyView memory beforeA = validator.getPolicy(accountA);
         assertTrue(beforeA.pendingSwap.active);
         assertTrue(beforeA.pendingDelay.active);
-        assertEq(beforeA.controlNonce, 2);
+        assertEq(beforeA.ownerNonce, 2);
+        assertEq(beforeA.emergencyNonce, 0);
 
         vm.prank(accountA);
         validator.onUninstall("");
@@ -1207,7 +1306,8 @@ contract ControlPlaneTest is Test {
         assertEq(afterA.pendingDelay.executableAfter, 0);
         // Tombstones preserved
         assertEq(afterA.policyEpoch, 1);
-        assertEq(afterA.controlNonce, 2);
+        assertEq(afterA.ownerNonce, 2);
+        assertEq(afterA.emergencyNonce, 0);
         assertFalse(afterA.classicalRetired);
 
         // Account B: retire classical, then create unconfirmed emergency swap + pendingDelay, then uninstall
@@ -1218,17 +1318,19 @@ contract ControlPlaneTest is Test {
         validator.proposeSwap(accountB, 0, slhB0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         validator.executeSwap(accountB);
-        assertTrue(validator.getPolicy(accountB).classicalRetired); // epoch 1, nonce 1
+        assertTrue(validator.getPolicy(accountB).classicalRetired); // epoch 1, ownerNonce 1
 
         // Queue a pendingDelay AND an emergency swap that becomes unconfirmed
         vm.prank(accountB);
-        validator.setTimelockDelay(accountB, 12 hours, ""); // nonce 2
+        validator.setTimelockDelay(accountB, 12 hours, ""); // ownerNonce 2
         IHybridAgileValidator.SlotConfig memory falconB =
             _pqSlot(falconSigner, bytes12("fal-uninst-b"), IHybridAgileValidator.AlgoFamily.LATTICE_FALCON);
-        bytes32 propEmergB = validator.controlDigest(accountB, validator.actionHashProposeSwap(1, falconB));
+        bytes32 propEmergB = _emergDigest(
+            accountB, validator.actionHashProposeSwap(1, falconB, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.proposeSwap(
             accountB, 1, falconB, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, propEmergB)
-        ); // nonce 3
+        ); // emergencyNonce 1
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         validator.executeSwap(accountB); // epoch 2, unconfirmed active!
 
@@ -1247,7 +1349,8 @@ contract ControlPlaneTest is Test {
         // Permanent tombstones preserved & epoch advanced
         assertTrue(afterB.classicalRetired);
         assertEq(afterB.policyEpoch, 3);
-        assertEq(afterB.controlNonce, 3);
+        assertEq(afterB.ownerNonce, 2);
+        assertEq(afterB.emergencyNonce, 1);
     }
 
     // -------------------------------------------------------------------------
@@ -1314,7 +1417,8 @@ contract ControlPlaneTest is Test {
         validator.setTimelockDelay(accountA, 72 hours, garbage);
 
         // Reverting verifier and SSTORE-attempting verifier fail cleanly without mutating state (S10)
-        bytes32 freezeDigest = validator.controlDigest(accountA, validator.actionHashFreeze(0));
+        bytes32 freezeDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY));
         bytes memory validEmergSig = _signRaw(emergencyPk, freezeDigest);
 
         mockVerifier.setShouldRevert(true);
@@ -1370,6 +1474,179 @@ contract ControlPlaneTest is Test {
 
         validator.setClassicalRetiredForTest(accountA, true);
         vm.expectRevert(IHybridAgileValidator.ClassicalRetired.selector);
+        validator.executeSwap(accountA);
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Independent ownerNonce / emergencyNonce Front-Run Immunity
+    // -------------------------------------------------------------------------
+
+    function test_independentOwnerAndEmergencyNonces_emergencyFreezeCannotFrontRunOwnerRecovery() public {
+        _installDefault(accountA);
+
+        // Attacker with stolen emergency key proposes & executes an unconfirmed swap on Slot 1.
+        IHybridAgileValidator.SlotConfig memory attackerSlot =
+            _pqSlot(attackerSlhSigner, bytes12("att-fr-slot"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
+        bytes32 propDigest = _emergDigest(
+            accountA, validator.actionHashProposeSwap(1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
+        validator.proposeSwap(
+            accountA, 1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, propDigest)
+        );
+        vm.warp(vm.getBlockTimestamp() + 48 hours);
+        validator.executeSwap(accountA);
+
+        // Owner pre-signs revertSwap offline at current (epoch = 1, ownerNonce = 0).
+        bytes32 revertDigest = _ownerDigest(accountA, validator.actionHashRevertSwap());
+        bytes memory ownerRevertSigs = _signPair(revertDigest, eccPk, mldsaPk);
+
+        // Attacker observes owner's revertSwap in mempool and front-runs by calling freeze(0, EMERGENCY)!
+        bytes32 frontRunFreezeDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY));
+        validator.freeze(
+            accountA, 0, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, frontRunFreezeDigest)
+        );
+        assertEq(uint8(validator.getSlot(accountA, 0).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 2);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 0);
+
+        // Owner's pre-signed revertSwap STILL SUCCEEDS because ownerNonce was untouched by emergency freeze!
+        vm.prank(relayer);
+        validator.revertSwap(accountA, ownerRevertSigs);
+        assertFalse(validator.getPolicy(accountA).unconfirmed.active);
+        assertEq(validator.getPolicy(accountA).policyEpoch, 2);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 1);
+
+        // Similarly, owner pre-signs rotateEmergencyKey while attacker front-runs with freeze(1, EMERGENCY).
+        bytes memory emerg2Signer = _erc7913Signer(address(mockVerifier), emergency2SignerAddr, bytes12("slh-emerg-02"));
+        bytes32 rotDigest = _ownerDigest(
+            accountA, validator.actionHashRotateEmergencyKey(emerg2Signer, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
+        );
+        bytes memory ownerRotSigs = _signPair(rotDigest, eccPk, mldsaPk);
+
+        bytes32 frontRunFreeze1Digest =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
+        validator.freeze(
+            accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, frontRunFreeze1Digest)
+        );
+        assertEq(validator.getPolicy(accountA).emergencyNonce, 3);
+        assertEq(validator.getPolicy(accountA).ownerNonce, 1);
+
+        // Owner's pre-signed rotateEmergencyKey STILL SUCCEEDS!
+        vm.prank(relayer);
+        validator.rotateEmergencyKey(accountA, emerg2Signer, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, ownerRotSigs);
+        assertEq(keccak256(validator.getPolicy(accountA).emergencySigner), keccak256(emerg2Signer));
+        assertEq(validator.getPolicy(accountA).ownerNonce, 2);
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. AuthKind-Bound actionHash Cross-Auth Replay Rejection
+    // -------------------------------------------------------------------------
+
+    function test_authKindBoundActionHash_rejectsCrossAuthReplay() public {
+        _installDefault(accountA);
+
+        IHybridAgileValidator.SlotConfig memory newSlhSlot =
+            _pqSlot(slhSigner, bytes12("slh-auth-bnd"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
+
+        // actionHashFreeze and actionHashProposeSwap strictly distinguish EMERGENCY vs ALL_ORIGINAL
+        assertTrue(
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+                != validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
+        assertTrue(
+            validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+                != validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
+
+        // Signing freeze with mismatched AuthKind actionHash or mismatched AuthKind digest fails
+        bytes32 wrongFreezeDigest =
+            _ownerDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY));
+        vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
+        validator.freeze(
+            accountA, 1, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, _signPair(wrongFreezeDigest, eccPk, mldsaPk)
+        );
+
+        bytes32 wrongEmergFreezeDigest =
+            _emergDigest(accountA, validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.ALL_ORIGINAL));
+        vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
+        validator.freeze(
+            accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, wrongEmergFreezeDigest)
+        );
+
+        // Signing proposeSwap with EMERGENCY actionHash submitted under ALL_ORIGINAL (and vice versa) fails
+        bytes32 wrongPropDigest = _ownerDigest(
+            accountA, validator.actionHashProposeSwap(1, newSlhSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
+        vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
+        validator.proposeSwap(
+            accountA,
+            1,
+            newSlhSlot,
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
+            _signPair(wrongPropDigest, eccPk, mldsaPk)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Emergency Signer Distinct From Slots & PQ EOA Rejection Across Swap & Rotate
+    // -------------------------------------------------------------------------
+
+    function test_emergencySignerDistinctFromSlots_andPqEoaRejectedAcrossSwapAndRotate() public {
+        _installDefault(accountA);
+
+        // 1. proposeSwap attempting to install emergencySigner into a slot reverts EmergencySignerMatchesSlot
+        IHybridAgileValidator.SlotConfig memory emergAsSlot = IHybridAgileValidator.SlotConfig({
+            signer: validator.getPolicy(accountA).emergencySigner,
+            frameVerifier: address(0),
+            frameKey: bytes32(0),
+            family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+        });
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.EmergencySignerMatchesSlot.selector, uint8(1)));
+        vm.prank(accountA);
+        validator.proposeSwap(accountA, 1, emergAsSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+
+        // 2. rotateEmergencyKey attempting to set emergencySigner equal to slot 0 or slot 1 reverts
+        bytes memory slot0Signer = validator.getSlot(accountA, 0).config.signer;
+        // Slot 0 is a 20-byte EOA so _requireNotPqEoa rejects it first!
+        vm.expectRevert(IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector);
+        vm.prank(accountA);
+        validator.rotateEmergencyKey(accountA, slot0Signer, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, "");
+
+        bytes memory slot1Signer = validator.getSlot(accountA, 1).config.signer;
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.EmergencySignerMatchesSlot.selector, uint8(1)));
+        vm.prank(accountA);
+        validator.rotateEmergencyKey(accountA, slot1Signer, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, "");
+
+        // 3. proposeSwap with bare 20-byte EOA in PQ slot reverts PostQuantumEOASignerNotAllowed
+        IHybridAgileValidator.SlotConfig memory pqEoaSlot = IHybridAgileValidator.SlotConfig({
+            signer: abi.encodePacked(slhSigner),
+            frameVerifier: address(0),
+            frameKey: bytes32(0),
+            family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+        });
+        vm.expectRevert(IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector);
+        vm.prank(accountA);
+        validator.proposeSwap(accountA, 1, pqEoaSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+
+        // 4. rotateEmergencyKey with bare 20-byte EOA reverts PostQuantumEOASignerNotAllowed
+        vm.expectRevert(IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector);
+        vm.prank(accountA);
+        validator.rotateEmergencyKey(
+            accountA, abi.encodePacked(emergency2SignerAddr), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, ""
+        );
+
+        // 5. executeSwap re-validates EmergencySignerMatchesSlot if emergency key rotated to pending swap's signer!
+        IHybridAgileValidator.SlotConfig memory slhSlot =
+            _pqSlot(slhSigner, bytes12("slh-race-chk"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
+        vm.prank(accountA);
+        validator.proposeSwap(accountA, 1, slhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+
+        vm.prank(accountA);
+        validator.rotateEmergencyKey(accountA, slhSlot.signer, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, "");
+
+        vm.warp(vm.getBlockTimestamp() + 48 hours);
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.EmergencySignerMatchesSlot.selector, uint8(1)));
         validator.executeSwap(accountA);
     }
 }

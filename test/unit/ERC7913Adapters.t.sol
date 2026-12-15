@@ -11,18 +11,20 @@ import {ERC7913MlDsa44Adapter} from "../../src/verifiers/ERC7913MlDsa44Adapter.s
 import {ERC7913SlhDsa128sAdapter} from "../../src/verifiers/ERC7913SlhDsa128sAdapter.sol";
 import {PQFixtureHelper} from "../helpers/PQFixtureHelper.sol";
 
-/// @dev Configurable mock verifier returning arbitrary raw bytes or reverting/panicking to verify S9.
+/// @dev Configurable mock verifier returning arbitrary raw bytes, reverting/panicking, or attempting SSTORE (S9/S10).
 contract MockRawReturnVerifier {
     enum Mode {
         RETURN_RAW,
         REVERT_CUSTOM,
-        PANIC_DIV_ZERO
+        PANIC_DIV_ZERO,
+        ATTEMPT_SSTORE
     }
 
     error MockBoom();
 
     Mode public mode;
     bytes public rawReturn;
+    uint256 public sstoreProbe;
 
     function setReturnRaw(bytes calldata data) external {
         mode = Mode.RETURN_RAW;
@@ -37,6 +39,11 @@ contract MockRawReturnVerifier {
         mode = Mode.PANIC_DIV_ZERO;
     }
 
+    function setAttemptSstore(bytes calldata data) external {
+        mode = Mode.ATTEMPT_SSTORE;
+        rawReturn = data;
+    }
+
     fallback() external {
         if (mode == Mode.REVERT_CUSTOM) {
             revert MockBoom();
@@ -48,6 +55,9 @@ contract MockRawReturnVerifier {
                 mstore(0, x)
                 return(0, 32)
             }
+        }
+        if (mode == Mode.ATTEMPT_SSTORE) {
+            ++sstoreProbe;
         }
         bytes memory out = rawReturn;
         assembly ("memory-safe") {
@@ -70,6 +80,10 @@ contract ERC7913AdaptersTest is Test {
     SLHDSAVerifier internal slhVerifier;
     ERC7913SlhDsa128sAdapter internal slhAdapter;
 
+    // Cached unit vectors so fuzz tests avoid re-parsing JSON on every run.
+    PQFixtureHelper.MlDsaVector internal cachedMlVec1;
+    PQFixtureHelper.SlhDsaVector internal cachedSlhVec1;
+
     function setUp() public {
         f1600Helper = PQFixtureHelper.deployF1600Helper();
         dilithium = new ZKNOX_dilithium(f1600Helper);
@@ -77,6 +91,9 @@ contract ERC7913AdaptersTest is Test {
 
         slhVerifier = new SLHDSAVerifier();
         slhAdapter = new ERC7913SlhDsa128sAdapter(address(slhVerifier));
+
+        cachedMlVec1 = PQFixtureHelper.loadMlDsaVector("unit_key1_digest1");
+        cachedSlhVec1 = PQFixtureHelper.loadSlhDsaVector("unit_emergency1_digest1");
     }
 
     // -------------------------------------------------------------------------
@@ -116,7 +133,7 @@ contract ERC7913AdaptersTest is Test {
         assertEq(f1600Helper.codehash, PQFixtureHelper.F1600_CODEHASH);
         assertEq(dilithium.f1600Helper(), f1600Helper);
 
-        PQFixtureHelper.MlDsaVector memory v1 = PQFixtureHelper.loadMlDsaVector("unit_key1_digest1");
+        PQFixtureHelper.MlDsaVector memory v1 = cachedMlVec1;
         assertEq(v1.digest, UNIT_DIGEST_1);
         assertEq(v1.expandedPk.length, 21216);
         assertEq(v1.signature.length, 2420);
@@ -152,7 +169,7 @@ contract ERC7913AdaptersTest is Test {
     }
 
     function test_mlDsa44Adapter_rejectsWrongDigestFlippedBitWrongPkHash() public view {
-        PQFixtureHelper.MlDsaVector memory v1 = PQFixtureHelper.loadMlDsaVector("unit_key1_digest1");
+        PQFixtureHelper.MlDsaVector memory v1 = cachedMlVec1;
         PQFixtureHelper.MlDsaVector memory v2 = PQFixtureHelper.loadMlDsaVector("unit_key2_digest1");
 
         bytes memory key1 = abi.encodePacked(v1.pkHash);
@@ -194,7 +211,7 @@ contract ERC7913AdaptersTest is Test {
     }
 
     function test_mlDsa44Adapter_catchesInnerBadPubKeyBlobRevert() public {
-        PQFixtureHelper.MlDsaVector memory v1 = PQFixtureHelper.loadMlDsaVector("unit_key1_digest1");
+        PQFixtureHelper.MlDsaVector memory v1 = cachedMlVec1;
 
         // Case A: 21,216-byte blob with corrupted polynomial length header word (polynomial 7 length != 32).
         // Calling ZKNOX_dilithium directly reverts with BadPubKeyBlob().
@@ -249,13 +266,27 @@ contract ERC7913AdaptersTest is Test {
     ///      so every run reaches `ZKNOX_dilithium.verify` (exercising both `BadPubKeyBlob` and bad-coeff paths).
     function test_mlDsa44Adapter_neverRevertsOnMutatedCommittedBlob(uint256 offset, uint8 xorMask) public view {
         vm.assume(xorMask != 0);
-        PQFixtureHelper.MlDsaVector memory v1 = PQFixtureHelper.loadMlDsaVector("unit_key1_digest1");
-        bytes memory mutatedPk = bytes.concat(v1.expandedPk);
+        bytes memory mutatedPk = bytes.concat(cachedMlVec1.expandedPk);
         mutatedPk[offset % 21216] ^= bytes1(xorMask);
         bytes32 mutatedHash = keccak256(mutatedPk);
 
-        bytes4 res =
-            mlDsaAdapter.verify(abi.encodePacked(mutatedHash), v1.digest, abi.encodePacked(mutatedPk, v1.signature));
+        bytes4 res = mlDsaAdapter.verify(
+            abi.encodePacked(mutatedHash), cachedMlVec1.digest, abi.encodePacked(mutatedPk, cachedMlVec1.signature)
+        );
+        assertEq(res, INVALID);
+    }
+
+    /// @dev Fuzzes exact-length (2,420 B) mutated ML-DSA-44 raw signatures against a valid committed expandedPk.
+    function test_mlDsa44Adapter_neverRevertsOnMutatedRawSig(uint256 offset, uint8 xorMask) public view {
+        vm.assume(xorMask != 0);
+        bytes memory mutatedSig = bytes.concat(cachedMlVec1.signature);
+        mutatedSig[offset % 2420] ^= bytes1(xorMask);
+
+        bytes4 res = mlDsaAdapter.verify(
+            abi.encodePacked(cachedMlVec1.pkHash),
+            cachedMlVec1.digest,
+            abi.encodePacked(cachedMlVec1.expandedPk, mutatedSig)
+        );
         assertEq(res, INVALID);
     }
 
@@ -264,7 +295,7 @@ contract ERC7913AdaptersTest is Test {
     // -------------------------------------------------------------------------
 
     function test_slhDsa128sAdapter_validSignaturePassesThroughSignatureChecker() public view {
-        PQFixtureHelper.SlhDsaVector memory v1 = PQFixtureHelper.loadSlhDsaVector("unit_emergency1_digest1");
+        PQFixtureHelper.SlhDsaVector memory v1 = cachedSlhVec1;
         assertEq(v1.digest, UNIT_DIGEST_1);
         assertEq(v1.pk.length, 32);
         assertEq(v1.signature.length, 7856);
@@ -303,7 +334,7 @@ contract ERC7913AdaptersTest is Test {
     }
 
     function test_slhDsa128sAdapter_rejectsWrongDigestAndFlippedBit() public view {
-        PQFixtureHelper.SlhDsaVector memory v1 = PQFixtureHelper.loadSlhDsaVector("unit_emergency1_digest1");
+        PQFixtureHelper.SlhDsaVector memory v1 = cachedSlhVec1;
         PQFixtureHelper.SlhDsaVector memory v2 = PQFixtureHelper.loadSlhDsaVector("unit_emergency2_digest1");
         bytes memory signer1 = abi.encodePacked(address(slhAdapter), v1.pk);
 
@@ -342,8 +373,18 @@ contract ERC7913AdaptersTest is Test {
         assertEq(res, INVALID);
     }
 
+    /// @dev Fuzzes exact-length (32 B pk, 7,856 B mutated sig) SLH-DSA-SHA2-128s inputs reaching `SLHDSAVerifier`.
+    function test_slhDsa128sAdapter_neverRevertsOnMutatedExactLengthSig(uint256 offset, uint8 xorMask) public view {
+        vm.assume(xorMask != 0);
+        bytes memory mutatedSig = bytes.concat(cachedSlhVec1.signature);
+        mutatedSig[offset % 7856] ^= bytes1(xorMask);
+
+        bytes4 res = slhAdapter.verify(cachedSlhVec1.pk, cachedSlhVec1.digest, mutatedSig);
+        assertEq(res, INVALID);
+    }
+
     // -------------------------------------------------------------------------
-    // Underlying Verifier Failure / Malformed Returndata Handling (S9, S10)
+    // Underlying Verifier Failure / Malformed Returndata / S10 STATICCALL (S9, S10)
     // -------------------------------------------------------------------------
 
     function test_adapters_catchRevertingAndMalformedReturnVerifiers() public {
@@ -373,22 +414,50 @@ contract ERC7913AdaptersTest is Test {
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 4. Returndata length != 32 (64 bytes, even with valid first word) -> 0xffffffff
+        // 4. 4-byte unpadded magic and 31-byte truncated returndata -> 0xffffffff
+        mock.setReturnRaw(abi.encodePacked(MAGIC));
+        assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
+        assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
+
+        mock.setReturnRaw(new bytes(31));
+        assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
+        assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
+
+        // 5. Returndata length != 32 (64 bytes, even with valid first word) -> 0xffffffff
         mock.setReturnRaw(abi.encode(MAGIC, uint256(0)));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         mock.setReturnRaw(abi.encode(true, uint256(0)));
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 5. Dirty trailing padding on bytes4 (would revert abi.decode(..., (bytes4))) -> 0xffffffff
+        // 6. Large 64 KB returnbomb (bounded 32 B staticcall never copies excess returndata or OOGs) -> 0xffffffff
+        bytes memory returnBomb = new bytes(65536);
+        returnBomb[0] = bytes1(uint8(bytes4(MAGIC)[0]));
+        returnBomb[1] = bytes1(uint8(bytes4(MAGIC)[1]));
+        returnBomb[2] = bytes1(uint8(bytes4(MAGIC)[2]));
+        returnBomb[3] = bytes1(uint8(bytes4(MAGIC)[3]));
+        mock.setReturnRaw(returnBomb);
+        assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
+        assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
+
+        // 7. Dirty trailing padding on bytes4 (would revert abi.decode(..., (bytes4))) -> 0xffffffff
         bytes32 dirtyMagic = bytes32(MAGIC) | bytes32(uint256(1));
         mock.setReturnRaw(abi.encode(dirtyMagic));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
 
-        // 6. Non-canonical bool uint256(2) (would revert abi.decode(..., (bool))) -> 0xffffffff
+        // 8. Non-canonical bool uint256(2) (would revert abi.decode(..., (bool))) -> 0xffffffff
         mock.setReturnRaw(abi.encode(uint256(2)));
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 7. Exact canonical 32-byte return succeeds
+        // 9. S10 STATICCALL enforcement: inner SSTORE fails cleanly on BOTH adapters without mutating state
+        mock.setAttemptSstore(abi.encode(MAGIC));
+        assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
+        assertEq(mock.sstoreProbe(), 0);
+
+        mock.setAttemptSstore(abi.encode(true));
+        assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
+        assertEq(mock.sstoreProbe(), 0);
+
+        // 10. Exact canonical 32-byte return succeeds
         mock.setReturnRaw(abi.encode(MAGIC));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), MAGIC);
         mock.setReturnRaw(abi.encode(true));

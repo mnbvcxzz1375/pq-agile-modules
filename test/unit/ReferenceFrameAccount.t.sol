@@ -11,6 +11,7 @@ import {
     ModePayload
 } from "@openzeppelin/contracts/account/utils/draft-ERC7579Utils.sol";
 import {
+    IERC7579Hook,
     IERC7579Module,
     MODULE_TYPE_VALIDATOR,
     MODULE_TYPE_EXECUTOR,
@@ -76,6 +77,39 @@ contract MockNonFrameValidator is IERC7579Module {
 
     function isModuleType(uint256 moduleTypeId) external pure override returns (bool) {
         return moduleTypeId == MODULE_TYPE_VALIDATOR;
+    }
+}
+
+/// @dev Type-4 ERC-7579 hook tracking `preCheck`/`postCheck` invocations and supporting revert injection.
+contract MockTrackingHook is IERC7579Hook {
+    error HookBlocked();
+
+    uint256 public preCheckCount;
+    uint256 public postCheckCount;
+    bool public shouldRevert;
+
+    function setShouldRevert(bool value) external {
+        shouldRevert = value;
+    }
+
+    function onInstall(bytes calldata) external override {}
+
+    function onUninstall(bytes calldata) external override {}
+
+    function isModuleType(uint256 moduleTypeId) external pure override returns (bool) {
+        return moduleTypeId == MODULE_TYPE_HOOK;
+    }
+
+    function preCheck(address, uint256, bytes calldata) external override returns (bytes memory) {
+        if (shouldRevert) revert HookBlocked();
+        ++preCheckCount;
+        return abi.encode(preCheckCount);
+    }
+
+    function postCheck(bytes calldata hookData) external override {
+        if (shouldRevert) revert HookBlocked();
+        require(abi.decode(hookData, (uint256)) == preCheckCount, "hookData mismatch");
+        ++postCheckCount;
     }
 }
 
@@ -328,6 +362,21 @@ contract ReferenceFrameAccountTest is Test {
         assertEq(frameEnv.payer(), address(0));
         assertEq(frameEnv.lastApprovedScope(), FrameConstants.APPROVE_EXECUTION);
 
+        // Invalid 1-byte narrowing scopes (0x00, 0x04, 0xff) cause validateFrame -> 0 -> verify reverts without APPROVE
+        _setupStandardFrameTx(address(account), FrameConstants.APPROVE_EXECUTION_AND_PAYMENT, address(account));
+        vm.prank(address(account));
+        assertEq(validator.validateFrame(hex"00"), FrameConstants.APPROVE_NONE);
+        vm.prank(address(account));
+        assertEq(validator.validateFrame(hex"04"), FrameConstants.APPROVE_NONE);
+        vm.prank(address(account));
+        assertEq(validator.validateFrame(hex"ff"), FrameConstants.APPROVE_NONE);
+
+        vm.prank(FrameConstants.ENTRY_POINT);
+        vm.expectRevert(abi.encodeWithSelector(ReferenceFrameAccount.VerificationFailed.selector, uint8(0)));
+        account.verify(abi.encodePacked(address(validator), hex"ff"));
+        assertFalse(frameEnv.senderApproved());
+        assertEq(frameEnv.lastApprovedScope(), 0);
+
         // Extra trailing validator data (> 1 byte) causes validateFrame -> 0 -> verify reverts without APPROVE
         _setupStandardFrameTx(address(account), FrameConstants.APPROVE_EXECUTION_AND_PAYMENT, address(account));
         vm.prank(FrameConstants.ENTRY_POINT);
@@ -375,7 +424,11 @@ contract ReferenceFrameAccountTest is Test {
 
         // 3d. Both claims valid, but Slot 1 is FROZEN (S1)
         _addBothClaims();
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, freezeDigest)
         );
@@ -394,7 +447,11 @@ contract ReferenceFrameAccountTest is Test {
             frameKey: swapSphincsFrameKey,
             family: IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS
         });
-        bytes32 swapDigest = validator.controlDigest(address(account), validator.actionHashProposeSwap(1, newSlot));
+        bytes32 swapDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, newSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         validator.proposeSwap(
             address(account), 1, newSlot, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, swapDigest)
         );
@@ -489,9 +546,12 @@ contract ReferenceFrameAccountTest is Test {
         account.execute(_singleExecMode(), execCalldata);
         assertEq(mockTarget.value(), 0);
 
-        // Constructor guards: reject zero frameEnv and reject 0xaa as ERC-4337 entryPoint
+        // Constructor guards: reject zero or codeless frameEnv and reject 0xaa as ERC-4337 entryPoint
         vm.expectRevert(ReferenceFrameAccount.InvalidFrameEnv.selector);
         new ReferenceFrameAccount(address(0), false, address(0));
+
+        vm.expectRevert(ReferenceFrameAccount.InvalidFrameEnv.selector);
+        new ReferenceFrameAccount(makeAddr("codelessFrameEnv"), false, address(0));
 
         vm.expectRevert(
             abi.encodeWithSelector(ReferenceFrameAccount.InvalidEntryPoint.selector, FrameConstants.ENTRY_POINT)
@@ -1044,5 +1104,68 @@ contract ReferenceFrameAccountTest is Test {
         vm.prank(deployer);
         vm.expectRevert(ReferenceFrameAccount.AlreadyInitialized.selector);
         selfInitAccount.initialize(address(validator), initData);
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Type-4 ERC-7579 Hook Integration Across Type-11 Lifecycle, Execute & Verify
+    // -------------------------------------------------------------------------
+
+    function test_type4Hook_firesOnType11LifecycleAndExecute_skipsVerify_andBlocksWhenReverting() public {
+        MockTrackingHook hook = new MockTrackingHook();
+
+        // Install Type-4 hook on account.
+        vm.prank(address(account));
+        account.installModule(MODULE_TYPE_HOOK, address(hook), "");
+        assertTrue(account.isModuleInstalled(MODULE_TYPE_HOOK, address(hook), ""));
+        uint256 preAfterHookInstall = hook.preCheckCount();
+        uint256 postAfterHookInstall = hook.postCheckCount();
+
+        // 1. Type-11 uninstallModule fires preCheck/postCheck exactly once.
+        vm.prank(address(account));
+        account.uninstallModule(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), "");
+        assertEq(hook.preCheckCount(), preAfterHookInstall + 1);
+        assertEq(hook.postCheckCount(), postAfterHookInstall + 1);
+
+        // 2. Type-11 installModule fires preCheck/postCheck exactly once.
+        vm.prank(address(account));
+        account.installModule(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), "");
+        assertEq(hook.preCheckCount(), preAfterHookInstall + 2);
+        assertEq(hook.postCheckCount(), postAfterHookInstall + 2);
+
+        // 3. VERIFY frame (`account.verify`) fires hook ZERO times.
+        _setupStandardFrameTx(address(account), FrameConstants.APPROVE_EXECUTION_AND_PAYMENT, address(account));
+        _addBothClaims();
+        vm.prank(FrameConstants.ENTRY_POINT);
+        assertEq(account.verify(abi.encodePacked(address(validator))), FrameConstants.APPROVE_EXECUTION_AND_PAYMENT);
+        assertEq(hook.preCheckCount(), preAfterHookInstall + 2);
+        assertEq(hook.postCheckCount(), postAfterHookInstall + 2);
+
+        // 4. SENDER frame (`account.execute`) fires preCheck/postCheck exactly once.
+        bytes memory execCalldata =
+            abi.encodePacked(address(mockTarget), uint256(0), abi.encodeCall(MockTarget.setValue, (777)));
+        vm.prank(address(account));
+        account.execute(_singleExecMode(), execCalldata);
+        assertEq(mockTarget.value(), 777);
+        assertEq(hook.preCheckCount(), preAfterHookInstall + 3);
+        assertEq(hook.postCheckCount(), postAfterHookInstall + 3);
+
+        // 5. Reverting hook blocks Type-11 uninstallModule and installModule (and leaves Type-11 state unchanged).
+        hook.setShouldRevert(true);
+        vm.prank(address(account));
+        vm.expectRevert(MockTrackingHook.HookBlocked.selector);
+        account.uninstallModule(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), "");
+        assertTrue(account.isModuleInstalled(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), ""));
+
+        // Uninstall cleanly with hook unblocked, then prove reverting hook also blocks Type-11 installModule.
+        hook.setShouldRevert(false);
+        vm.prank(address(account));
+        account.uninstallModule(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), "");
+        assertFalse(account.isModuleInstalled(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), ""));
+
+        hook.setShouldRevert(true);
+        vm.prank(address(account));
+        vm.expectRevert(MockTrackingHook.HookBlocked.selector);
+        account.installModule(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), "");
+        assertFalse(account.isModuleInstalled(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(validator), ""));
     }
 }

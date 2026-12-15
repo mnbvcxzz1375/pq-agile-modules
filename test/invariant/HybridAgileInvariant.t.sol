@@ -89,6 +89,8 @@ contract HybridAgileHandler is Test {
     uint256 public callsAttackerTryValidateFrame;
     uint256 public callsAttackerTryCancelOrUnfreeze;
     uint256 public callsS6ReinstallEccBlocked;
+    uint256 public callsInvalidPolicyProbesBlocked;
+    uint256 public callsEmergencyFrontRunSurvived;
 
     constructor(
         MockFrameEnv frameEnv_,
@@ -117,14 +119,17 @@ contract HybridAgileHandler is Test {
 
     function ownerFreeze(uint8 slotSeed, bool useSelfCall) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
-        if (policy.unconfirmed.active || !_allSlotsActive(policy.slotCount)) return;
+        if (policy.unconfirmed.active) return;
 
-        uint8 idx = slotSeed % policy.slotCount;
-        if (useSelfCall) {
+        (bool found, uint8 idx) =
+            _findSlotWithStatus(slotSeed, policy.slotCount, IHybridAgileValidator.SlotStatus.ACTIVE);
+        if (!found) return;
+
+        if (useSelfCall && _allSlotsActive(policy.slotCount)) {
             vm.prank(address(ACCOUNT));
             VALIDATOR.freeze(address(ACCOUNT), idx, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
         } else {
-            bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashFreeze(idx));
+            bytes32 digest = _ownerDigest(VALIDATOR.actionHashFreeze(idx, IHybridAgileValidator.AuthKind.ALL_ORIGINAL));
             bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
             vm.prank(RELAYER);
             VALIDATOR.freeze(address(ACCOUNT), idx, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, sigs);
@@ -142,7 +147,7 @@ contract HybridAgileHandler is Test {
             _findSlotWithStatus(slotSeed, policy.slotCount, IHybridAgileValidator.SlotStatus.FROZEN);
         if (!found) return;
 
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashUnfreeze(idx));
+        bytes32 digest = _ownerDigest(VALIDATOR.actionHashUnfreeze(idx));
         bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
         vm.prank(RELAYER);
         VALIDATOR.unfreeze(address(ACCOUNT), idx, sigs);
@@ -151,7 +156,7 @@ contract HybridAgileHandler is Test {
         _syncGhosts();
     }
 
-    function ownerProposeSwap(uint8 slotSeed, uint8 familySeed, uint8 authSeed) external {
+    function ownerProposeSwap(uint8 slotSeed, uint8 familySeed, uint8 authSeed, bool useSelfCall) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (policy.pendingSwap.active || policy.unconfirmed.active) return;
 
@@ -163,15 +168,18 @@ contract HybridAgileHandler is Test {
         // ~67% owner emergency swaps (exercising UNCONFIRMED -> confirmSwap -> deferred S6), ~33% ALL_ORIGINAL swaps.
         bool byEmergency = (authSeed % 3) != 1;
         if (byEmergency) {
-            bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashProposeSwap(idx, newSlot));
+            bytes32 digest =
+                _emergDigest(VALIDATOR.actionHashProposeSwap(idx, newSlot, IHybridAgileValidator.AuthKind.EMERGENCY));
             bytes memory sig = _signEcdsa(currentEmergencyPk, digest);
             vm.prank(RELAYER);
             VALIDATOR.proposeSwap(address(ACCOUNT), idx, newSlot, IHybridAgileValidator.AuthKind.EMERGENCY, sig);
-        } else if ((slotSeed & 1) == 0 && _allSlotsActive(policy.slotCount)) {
+        } else if (useSelfCall && _allSlotsActive(policy.slotCount)) {
             vm.prank(address(ACCOUNT));
             VALIDATOR.proposeSwap(address(ACCOUNT), idx, newSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
         } else {
-            bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashProposeSwap(idx, newSlot));
+            bytes32 digest = _ownerDigest(
+                VALIDATOR.actionHashProposeSwap(idx, newSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+            );
             bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
             vm.prank(RELAYER);
             VALIDATOR.proposeSwap(address(ACCOUNT), idx, newSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, sigs);
@@ -189,7 +197,7 @@ contract HybridAgileHandler is Test {
         bool isOwnProposal = isOwnerSigner[keccak256(policy.pendingSwap.newSlot.signer)];
         if (isOwnProposal && (seed & 7) != 5) return;
 
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashCancelSwap());
+        bytes32 digest = _ownerDigest(VALIDATOR.actionHashCancelSwap());
         bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
         vm.prank(RELAYER);
         VALIDATOR.cancelSwap(address(ACCOUNT), sigs);
@@ -207,7 +215,7 @@ contract HybridAgileHandler is Test {
             VALIDATOR.getSlot(address(ACCOUNT), policy.unconfirmed.slotIndex);
         if (!isOwnerSigner[keccak256(unconfSlot.config.signer)]) return;
 
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashConfirmSwap());
+        bytes32 digest = _ownerDigest(VALIDATOR.actionHashConfirmSwap());
         bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
         vm.prank(RELAYER);
         VALIDATOR.confirmSwap(address(ACCOUNT), sigs);
@@ -225,7 +233,7 @@ contract HybridAgileHandler is Test {
             VALIDATOR.getSlot(address(ACCOUNT), policy.unconfirmed.slotIndex);
         if (isOwnerSigner[keccak256(unconfSlot.config.signer)] && (seed & 7) != 5) return;
 
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashRevertSwap());
+        bytes32 digest = _ownerDigest(VALIDATOR.actionHashRevertSwap());
         bytes memory sigs = _signAllOriginalOwnerSlotsForRevert(
             digest, policy.slotCount, policy.unconfirmed.slotIndex, policy.unconfirmed.previousSlot.signer
         );
@@ -243,7 +251,7 @@ contract HybridAgileHandler is Test {
         (uint256 newPk, bytes memory newEmergSigner) = _mintEmergencyKey(keySeed);
         bytes32 actionHash =
             VALIDATOR.actionHashRotateEmergencyKey(newEmergSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), actionHash);
+        bytes32 digest = _ownerDigest(actionHash);
         bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
 
         vm.prank(RELAYER);
@@ -256,14 +264,108 @@ contract HybridAgileHandler is Test {
         _syncGhosts();
     }
 
+    /// @notice Proves independent `ownerNonce`/`emergencyNonce`: owner pre-signs a recovery action (`revertSwap` or
+    ///         `rotateEmergencyKey`), attacker front-runs with an emergency `freeze`, and owner's pre-signed tx still succeeds.
+    function ownerRecoverySurvivesEmergencyFrontRun(uint8 slotSeed, uint256 keySeed) external {
+        IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
+        (bool foundActive, uint8 activeIdx) =
+            _findSlotWithStatus(slotSeed, policy.slotCount, IHybridAgileValidator.SlotStatus.ACTIVE);
+        if (!foundActive) return;
+
+        if (policy.unconfirmed.active) {
+            IHybridAgileValidator.SlotState memory unconfSlot =
+                VALIDATOR.getSlot(address(ACCOUNT), policy.unconfirmed.slotIndex);
+            // Only revert attacker-installed unconfirmed swaps here so legitimate owner swaps aren't starved of confirmSwap.
+            if (isOwnerSigner[keccak256(unconfSlot.config.signer)]) return;
+
+            bytes32 revertDigest = _ownerDigest(VALIDATOR.actionHashRevertSwap());
+            bytes memory ownerSigs = _signAllOriginalOwnerSlotsForRevert(
+                revertDigest, policy.slotCount, policy.unconfirmed.slotIndex, policy.unconfirmed.previousSlot.signer
+            );
+
+            // Attacker front-runs with emergency freeze on activeIdx (increments emergencyNonce only).
+            bytes32 freezeDigest =
+                _emergDigest(VALIDATOR.actionHashFreeze(activeIdx, IHybridAgileValidator.AuthKind.EMERGENCY));
+            vm.prank(ATTACKER_EOA);
+            VALIDATOR.freeze(
+                address(ACCOUNT),
+                activeIdx,
+                IHybridAgileValidator.AuthKind.EMERGENCY,
+                _signEcdsa(currentEmergencyPk, freezeDigest)
+            );
+            ++callsAttackerFreeze;
+
+            // Owner's pre-signed revertSwap MUST still succeed!
+            vm.prank(RELAYER);
+            VALIDATOR.revertSwap(address(ACCOUNT), ownerSigs);
+            ++callsOwnerRevertSwap;
+            ++callsEmergencyFrontRunSurvived;
+            _syncGhosts();
+            return;
+        }
+
+        if ((slotSeed & 1) == 0) {
+            // Pre-sign unfreeze(activeIdx) BEFORE attacker front-runs with freeze(activeIdx):
+            // freeze increments emergencyNonce only, so pre-signed unfreeze succeeds and restores ACTIVE status.
+            bytes32 unfreezeDigest = _ownerDigest(VALIDATOR.actionHashUnfreeze(activeIdx));
+            bytes memory unfreezeSigs = _signAllCurrentOwnerSlots(unfreezeDigest, policy.slotCount);
+
+            bytes32 frFreezeDigest =
+                _emergDigest(VALIDATOR.actionHashFreeze(activeIdx, IHybridAgileValidator.AuthKind.EMERGENCY));
+            vm.prank(ATTACKER_EOA);
+            VALIDATOR.freeze(
+                address(ACCOUNT),
+                activeIdx,
+                IHybridAgileValidator.AuthKind.EMERGENCY,
+                _signEcdsa(currentEmergencyPk, frFreezeDigest)
+            );
+            ++callsAttackerFreeze;
+
+            vm.prank(RELAYER);
+            VALIDATOR.unfreeze(address(ACCOUNT), activeIdx, unfreezeSigs);
+            ++callsOwnerUnfreeze;
+            ++callsEmergencyFrontRunSurvived;
+            _syncGhosts();
+            return;
+        }
+
+        (uint256 newPk, bytes memory newEmergSigner) = _mintEmergencyKey(keySeed);
+        bytes32 rotDigest = _ownerDigest(
+            VALIDATOR.actionHashRotateEmergencyKey(newEmergSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
+        );
+        bytes memory rotSigs = _signAllCurrentOwnerSlots(rotDigest, policy.slotCount);
+
+        // Attacker front-runs with emergency freeze on activeIdx (increments emergencyNonce only).
+        bytes32 frFreezeDigest2 =
+            _emergDigest(VALIDATOR.actionHashFreeze(activeIdx, IHybridAgileValidator.AuthKind.EMERGENCY));
+        vm.prank(ATTACKER_EOA);
+        VALIDATOR.freeze(
+            address(ACCOUNT),
+            activeIdx,
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            _signEcdsa(currentEmergencyPk, frFreezeDigest2)
+        );
+        ++callsAttackerFreeze;
+
+        // Owner's pre-signed rotateEmergencyKey MUST still succeed!
+        vm.prank(RELAYER);
+        VALIDATOR.rotateEmergencyKey(
+            address(ACCOUNT), newEmergSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, rotSigs
+        );
+        currentEmergencyPk = newPk;
+        ++callsOwnerRotateEmergency;
+        ++callsEmergencyFrontRunSurvived;
+        _syncGhosts();
+    }
+
     function ownerSetTimelockDelay(uint64 delaySeed) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (policy.unconfirmed.active) return;
 
-        // Safe: bounded to `[1 hours, 48 hours]`, well within `uint64`.
+        // Safe: bounded to `[1 hours, 30 days]`, well within `uint64` and `MAX_TIMELOCK_DELAY`.
         // forge-lint: disable-next-line(unsafe-typecast)
-        uint64 newDelay = uint64(bound(uint256(delaySeed), 1 hours, 48 hours));
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashSetTimelockDelay(newDelay));
+        uint64 newDelay = uint64(bound(uint256(delaySeed), 1 hours, 30 days));
+        bytes32 digest = _ownerDigest(VALIDATOR.actionHashSetTimelockDelay(newDelay));
         bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
 
         vm.prank(RELAYER);
@@ -301,9 +403,13 @@ contract HybridAgileHandler is Test {
             currentEmergencyPk = savedEmergencyPk;
             try ACCOUNT.installModule(MODULE_TYPE_VALIDATOR, address(VALIDATOR), abi.encode(forbiddenEccCfg)) {
                 ghostClassicalReinstallAllowed = true;
+                vm.stopPrank();
+                return;
             } catch (bytes memory reason) {
                 if (bytes4(reason) != IHybridAgileValidator.ClassicalRetired.selector) {
                     ghostClassicalReinstallAllowed = true;
+                    vm.stopPrank();
+                    return;
                 } else {
                     ++callsS6ReinstallEccBlocked;
                 }
@@ -326,7 +432,7 @@ contract HybridAgileHandler is Test {
     // -------------------------------------------------------------------------
 
     function warpTime(uint256 deltaSeed) external {
-        uint256 delta = bound(deltaSeed, 1 hours, 7 days);
+        uint256 delta = bound(deltaSeed, 1 hours, 30 days);
         vm.warp(block.timestamp + delta);
         ++callsWarpTime;
         _syncGhosts();
@@ -343,6 +449,7 @@ contract HybridAgileHandler is Test {
             vm.prank(RELAYER);
             try VALIDATOR.executeSwap(address(ACCOUNT)) {
                 ghostAttackerBypassedControl = true;
+                return;
             } catch {}
 
             if (!advancePastTimelock) return;
@@ -365,6 +472,7 @@ contract HybridAgileHandler is Test {
             vm.prank(RELAYER);
             try VALIDATOR.executeTimelockDelay(address(ACCOUNT)) {
                 ghostAttackerBypassedControl = true;
+                return;
             } catch {}
 
             if (!advancePastTimelock) return;
@@ -387,7 +495,7 @@ contract HybridAgileHandler is Test {
             _findSlotWithStatus(slotSeed, policy.slotCount, IHybridAgileValidator.SlotStatus.ACTIVE);
         if (!found) return;
 
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashFreeze(idx));
+        bytes32 digest = _emergDigest(VALIDATOR.actionHashFreeze(idx, IHybridAgileValidator.AuthKind.EMERGENCY));
         bytes memory sig = _signEcdsa(currentEmergencyPk, digest);
 
         vm.prank(ATTACKER_EOA);
@@ -406,7 +514,8 @@ contract HybridAgileHandler is Test {
             _pickValidFamily(idx, familySeed, policy.slotCount, policy.classicalRetired);
         IHybridAgileValidator.SlotConfig memory evilSlot = _mintAttackerSlot(newFamily);
 
-        bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashProposeSwap(idx, evilSlot));
+        bytes32 digest =
+            _emergDigest(VALIDATOR.actionHashProposeSwap(idx, evilSlot, IHybridAgileValidator.AuthKind.EMERGENCY));
         bytes memory sig = _signEcdsa(currentEmergencyPk, digest);
 
         if (policy.unconfirmed.active) {
@@ -414,9 +523,11 @@ contract HybridAgileHandler is Test {
             vm.prank(ATTACKER_EOA);
             try VALIDATOR.proposeSwap(address(ACCOUNT), idx, evilSlot, IHybridAgileValidator.AuthKind.EMERGENCY, sig) {
                 ghostAttackerBypassedControl = true;
+                return;
             } catch (bytes memory reason) {
                 if (bytes4(reason) != IHybridAgileValidator.UnconfirmedSwapExists.selector) {
                     ghostAttackerBypassedControl = true;
+                    return;
                 } else {
                     ++callsAttackerBlockedSecondSwap;
                 }
@@ -429,6 +540,105 @@ contract HybridAgileHandler is Test {
         VALIDATOR.proposeSwap(address(ACCOUNT), idx, evilSlot, IHybridAgileValidator.AuthKind.EMERGENCY, sig);
 
         ++callsAttackerProposeSwap;
+        _syncGhosts();
+    }
+
+    /// @notice Actively probes S2/S6/uniqueness/PQ-EOA/emergency-distinctness rejections with VALID signatures so
+    ///         `invariant_S2` and `invariant_S6` are non-vacuous against adversarial invalid proposals.
+    function attackerTryInvalidPolicyProposals(uint8 slotSeed, uint8 probeSeed) external {
+        IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
+        if (policy.unconfirmed.active) return;
+
+        uint8 idx = slotSeed % policy.slotCount;
+        uint256 probe = policy.pendingSwap.active ? 5 : (probeSeed % 6);
+
+        if (probe == 5) {
+            // Rotate emergency key to match an installed slot signer -> must revert EmergencySignerMatchesSlot or PostQuantumEOASignerNotAllowed.
+            bytes memory existingSigner = VALIDATOR.getSlot(address(ACCOUNT), idx).config.signer;
+            bytes32 rotDigest = _ownerDigest(
+                VALIDATOR.actionHashRotateEmergencyKey(existingSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
+            );
+            bytes memory ownerSigs = _signAllCurrentOwnerSlots(rotDigest, policy.slotCount);
+            vm.prank(RELAYER);
+            try VALIDATOR.rotateEmergencyKey(
+                address(ACCOUNT), existingSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, ownerSigs
+            ) {
+                ghostAttackerBypassedControl = true;
+                return;
+            } catch {
+                ++callsInvalidPolicyProbesBlocked;
+            }
+            _syncGhosts();
+            return;
+        }
+
+        IHybridAgileValidator.SlotConfig memory invalidSlot;
+        bytes4 expectedErr = bytes4(0);
+
+        if (probe == 0) {
+            // S2 violation: match sole assumption class of remaining slots (2x ECC, MLDSA+FALCON, or SLHDSA+LEANSPHINCS).
+            uint8 otherMask = 0;
+            for (uint8 j = 0; j < policy.slotCount; ++j) {
+                if (j == idx) continue;
+                otherMask |= _classBit(VALIDATOR.getSlot(address(ACCOUNT), j).config.family);
+            }
+            if (otherMask == 1) {
+                invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC);
+            } else if (otherMask == 2) {
+                invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.LATTICE_FALCON);
+            } else if (otherMask == 4) {
+                invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS);
+            } else {
+                // Multi-class remaining slots: probe DuplicateSigner instead so proposal is guaranteed invalid.
+                uint8 otherIdx = (idx + 1) % policy.slotCount;
+                invalidSlot = VALIDATOR.getSlot(address(ACCOUNT), otherIdx).config;
+                invalidSlot.frameVerifier = address(0);
+                invalidSlot.frameKey = bytes32(0);
+            }
+        } else if (probe == 1) {
+            // DuplicateSigner: copy another installed slot's signer bytes.
+            uint8 otherIdx = (idx + 1) % policy.slotCount;
+            invalidSlot = VALIDATOR.getSlot(address(ACCOUNT), otherIdx).config;
+            invalidSlot.frameVerifier = address(0);
+            invalidSlot.frameKey = bytes32(0);
+        } else if (probe == 2) {
+            // EmergencySignerMatchesSlot: propose current emergencySigner as a daily slot.
+            invalidSlot = IHybridAgileValidator.SlotConfig({
+                signer: policy.emergencySigner,
+                frameVerifier: address(0),
+                frameKey: bytes32(0),
+                family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+            });
+        } else if (probe == 3 && policy.classicalRetired) {
+            // S6 violation: propose CLASSICAL_ECC after classicalRetired has permanently latched.
+            invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC);
+            expectedErr = IHybridAgileValidator.ClassicalRetired.selector;
+        } else {
+            // PostQuantumEOASignerNotAllowed: bare 20-byte EOA assigned to a PQ slot.
+            invalidSlot = IHybridAgileValidator.SlotConfig({
+                signer: abi.encodePacked(vm.addr(ATTACKER_PK_BASE + (++nextAttackerNonce))),
+                frameVerifier: address(0),
+                frameKey: bytes32(0),
+                family: IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA
+            });
+            expectedErr = IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector;
+        }
+
+        bytes32 digest =
+            _emergDigest(VALIDATOR.actionHashProposeSwap(idx, invalidSlot, IHybridAgileValidator.AuthKind.EMERGENCY));
+        bytes memory sig = _signEcdsa(currentEmergencyPk, digest);
+
+        vm.prank(ATTACKER_EOA);
+        try VALIDATOR.proposeSwap(address(ACCOUNT), idx, invalidSlot, IHybridAgileValidator.AuthKind.EMERGENCY, sig) {
+            ghostAttackerBypassedControl = true;
+            return;
+        } catch (bytes memory reason) {
+            if (expectedErr != bytes4(0) && bytes4(reason) != expectedErr) {
+                ghostAttackerBypassedControl = true;
+                return;
+            }
+            ++callsInvalidPolicyProbesBlocked;
+        }
         _syncGhosts();
     }
 
@@ -496,36 +706,188 @@ contract HybridAgileHandler is Test {
         _syncGhosts();
     }
 
-    function attackerTryCancelOrUnfreeze(uint8 slotSeed, bool tryUnfreeze) external {
+    function attackerTryCancelOrUnfreeze(uint8 slotSeed, uint8 actionSeed) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
 
         if (policy.unconfirmed.active) {
-            // Attacker attempts to self-confirm its unconfirmed swap without owner keys.
-            bytes32 confirmDigest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashConfirmSwap());
-            bytes memory confirmSigs = _signWithAttackerCapabilities(confirmDigest, policy.slotCount);
-            vm.prank(ATTACKER_EOA);
-            try VALIDATOR.confirmSwap(address(ACCOUNT), confirmSigs) {
-                ghostAttackerBypassedControl = true;
-            } catch {}
-        } else if (tryUnfreeze) {
-            uint8 idx = slotSeed % policy.slotCount;
-            bytes32 unfreezeDigest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashUnfreeze(idx));
-            bytes memory unfreezeSigs = _signWithAttackerCapabilities(unfreezeDigest, policy.slotCount);
-            vm.prank(ATTACKER_EOA);
-            try VALIDATOR.unfreeze(address(ACCOUNT), idx, unfreezeSigs) {
-                ghostAttackerBypassedControl = true;
-            } catch {}
-        } else {
-            bytes32 cancelDigest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashCancelSwap());
+            if ((actionSeed & 1) == 0) {
+                bytes32 confirmDigest = _ownerDigest(VALIDATOR.actionHashConfirmSwap());
+                bytes memory confirmSigs = _signWithAttackerCapabilities(confirmDigest, policy.slotCount);
+                vm.prank(ATTACKER_EOA);
+                try VALIDATOR.confirmSwap(address(ACCOUNT), confirmSigs) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                } catch (bytes memory reason) {
+                    if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                        ghostAttackerBypassedControl = true;
+                        return;
+                    }
+                }
+            } else {
+                bytes32 revertDigest = _ownerDigest(VALIDATOR.actionHashRevertSwap());
+                bytes memory revertSigs = _signWithAttackerCapabilities(revertDigest, policy.slotCount);
+                vm.prank(ATTACKER_EOA);
+                try VALIDATOR.revertSwap(address(ACCOUNT), revertSigs) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                } catch (bytes memory reason) {
+                    if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                        ghostAttackerBypassedControl = true;
+                        return;
+                    }
+                }
+            }
+            ++callsAttackerTryCancelOrUnfreeze;
+            _syncGhosts();
+            return;
+        }
+
+        uint256 branch = actionSeed % 7;
+
+        if (branch == 0 && policy.pendingSwap.active) {
+            bytes32 cancelDigest = _ownerDigest(VALIDATOR.actionHashCancelSwap());
             bytes memory cancelSigs = _signWithAttackerCapabilities(cancelDigest, policy.slotCount);
             vm.prank(ATTACKER_EOA);
             try VALIDATOR.cancelSwap(address(ACCOUNT), cancelSigs) {
                 ghostAttackerBypassedControl = true;
-            } catch {}
+                return;
+            } catch (bytes memory reason) {
+                if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                }
+            }
+        } else if (branch == 1 && policy.pendingSwap.active) {
+            // Proposing a 2nd swap while one is pending MUST revert SwapAlreadyPending.
+            uint8 idx = slotSeed % policy.slotCount;
+            IHybridAgileValidator.AlgoFamily fam =
+                _pickValidFamily(idx, actionSeed, policy.slotCount, policy.classicalRetired);
+            IHybridAgileValidator.SlotConfig memory extraSlot = _mintAttackerSlot(fam);
+            bytes32 propDigest =
+                _emergDigest(VALIDATOR.actionHashProposeSwap(idx, extraSlot, IHybridAgileValidator.AuthKind.EMERGENCY));
+            vm.prank(ATTACKER_EOA);
+            try VALIDATOR.proposeSwap(
+                address(ACCOUNT),
+                idx,
+                extraSlot,
+                IHybridAgileValidator.AuthKind.EMERGENCY,
+                _signEcdsa(currentEmergencyPk, propDigest)
+            ) {
+                ghostAttackerBypassedControl = true;
+                return;
+            } catch (bytes memory reason) {
+                if (bytes4(reason) != IHybridAgileValidator.SwapAlreadyPending.selector) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                }
+            }
+        } else if (branch == 2) {
+            (bool foundFrozen, uint8 frozenIdx) =
+                _findSlotWithStatus(slotSeed, policy.slotCount, IHybridAgileValidator.SlotStatus.FROZEN);
+            if (foundFrozen) {
+                bytes32 unfreezeDigest = _ownerDigest(VALIDATOR.actionHashUnfreeze(frozenIdx));
+                bytes memory unfreezeSigs = _signWithAttackerCapabilities(unfreezeDigest, policy.slotCount);
+                vm.prank(ATTACKER_EOA);
+                try VALIDATOR.unfreeze(address(ACCOUNT), frozenIdx, unfreezeSigs) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                } catch (bytes memory reason) {
+                    if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                        ghostAttackerBypassedControl = true;
+                        return;
+                    }
+                }
+            } else {
+                _probeAttackerRotateEmergency(policy.slotCount, actionSeed);
+            }
+        } else if (branch == 3) {
+            _probeAttackerRotateEmergency(policy.slotCount, actionSeed);
+        } else if (branch == 4) {
+            bytes32 delayDigest = _ownerDigest(VALIDATOR.actionHashSetTimelockDelay(2 hours));
+            bytes memory delaySigs = _signWithAttackerCapabilities(delayDigest, policy.slotCount);
+            vm.prank(ATTACKER_EOA);
+            try VALIDATOR.setTimelockDelay(address(ACCOUNT), 2 hours, delaySigs) {
+                ghostAttackerBypassedControl = true;
+                return;
+            } catch (bytes memory reason) {
+                if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                }
+            }
+        } else if (branch == 5 && !policy.pendingSwap.active) {
+            uint8 idx = slotSeed % policy.slotCount;
+            IHybridAgileValidator.AlgoFamily fam =
+                _pickValidFamily(idx, actionSeed, policy.slotCount, policy.classicalRetired);
+            IHybridAgileValidator.SlotConfig memory evilSlot = _mintAttackerSlot(fam);
+            bytes32 propAllDigest = _ownerDigest(
+                VALIDATOR.actionHashProposeSwap(idx, evilSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+            );
+            bytes memory evilSigs = _signWithAttackerCapabilities(propAllDigest, policy.slotCount);
+            vm.prank(ATTACKER_EOA);
+            try VALIDATOR.proposeSwap(
+                address(ACCOUNT), idx, evilSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, evilSigs
+            ) {
+                ghostAttackerBypassedControl = true;
+                return;
+            } catch (bytes memory reason) {
+                if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                }
+            }
+        } else {
+            (bool foundActive, uint8 activeIdx) =
+                _findSlotWithStatus(slotSeed, policy.slotCount, IHybridAgileValidator.SlotStatus.ACTIVE);
+            if (foundActive) {
+                bytes32 freezeAllDigest =
+                    _ownerDigest(VALIDATOR.actionHashFreeze(activeIdx, IHybridAgileValidator.AuthKind.ALL_ORIGINAL));
+                bytes memory evilSigs = _signWithAttackerCapabilities(freezeAllDigest, policy.slotCount);
+                vm.prank(ATTACKER_EOA);
+                try VALIDATOR.freeze(
+                    address(ACCOUNT), activeIdx, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, evilSigs
+                ) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                } catch (bytes memory reason) {
+                    if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                        ghostAttackerBypassedControl = true;
+                        return;
+                    }
+                }
+            } else {
+                _probeAttackerRotateEmergency(policy.slotCount, actionSeed);
+            }
         }
 
         ++callsAttackerTryCancelOrUnfreeze;
         _syncGhosts();
+    }
+
+    function _probeAttackerRotateEmergency(uint8 slotCount, uint8 salt) internal {
+        (, bytes memory evilEmerg) = _mintEmergencyKey(uint256(salt) + 999);
+        bytes32 rotDigest = _ownerDigest(
+            VALIDATOR.actionHashRotateEmergencyKey(evilEmerg, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
+        );
+        bytes memory evilSigs = _signWithAttackerCapabilities(rotDigest, slotCount);
+        vm.prank(ATTACKER_EOA);
+        try VALIDATOR.rotateEmergencyKey(
+            address(ACCOUNT), evilEmerg, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA, evilSigs
+        ) {
+            ghostAttackerBypassedControl = true;
+        } catch (bytes memory reason) {
+            if (bytes4(reason) != IHybridAgileValidator.UnauthorizedControlAction.selector) {
+                ghostAttackerBypassedControl = true;
+            }
+        }
+    }
+
+    function _emergDigest(bytes32 actionHash) internal view returns (bytes32) {
+        return VALIDATOR.controlDigest(address(ACCOUNT), IHybridAgileValidator.AuthKind.EMERGENCY, actionHash);
+    }
+
+    function _ownerDigest(bytes32 actionHash) internal view returns (bytes32) {
+        return VALIDATOR.controlDigest(address(ACCOUNT), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, actionHash);
     }
 
     // -------------------------------------------------------------------------
@@ -912,7 +1274,7 @@ contract HybridAgileInvariantTest is Test {
         // Sanity check: confirm all 4 daily validation paths succeed on the initial ACTIVE slot set.
         _assertDailyPaths(false);
 
-        bytes4[] memory selectors = new bytes4[](17);
+        bytes4[] memory selectors = new bytes4[](19);
         selectors[0] = HybridAgileHandler.ownerFreeze.selector;
         selectors[1] = HybridAgileHandler.ownerUnfreeze.selector;
         selectors[2] = HybridAgileHandler.ownerProposeSwap.selector;
@@ -920,16 +1282,18 @@ contract HybridAgileInvariantTest is Test {
         selectors[4] = HybridAgileHandler.ownerConfirmSwap.selector;
         selectors[5] = HybridAgileHandler.ownerRevertSwap.selector;
         selectors[6] = HybridAgileHandler.ownerRotateEmergency.selector;
-        selectors[7] = HybridAgileHandler.ownerSetTimelockDelay.selector;
-        selectors[8] = HybridAgileHandler.ownerUninstallAndReinstall.selector;
-        selectors[9] = HybridAgileHandler.warpTime.selector;
-        selectors[10] = HybridAgileHandler.executeSwap.selector;
-        selectors[11] = HybridAgileHandler.executeTimelockDelay.selector;
-        selectors[12] = HybridAgileHandler.attackerFreeze.selector;
-        selectors[13] = HybridAgileHandler.attackerProposeSwapWithOwnKey.selector;
-        selectors[14] = HybridAgileHandler.attackerTryDailyTx.selector;
-        selectors[15] = HybridAgileHandler.attackerTryValidateFrame.selector;
-        selectors[16] = HybridAgileHandler.attackerTryCancelOrUnfreeze.selector;
+        selectors[7] = HybridAgileHandler.ownerRecoverySurvivesEmergencyFrontRun.selector;
+        selectors[8] = HybridAgileHandler.ownerSetTimelockDelay.selector;
+        selectors[9] = HybridAgileHandler.ownerUninstallAndReinstall.selector;
+        selectors[10] = HybridAgileHandler.warpTime.selector;
+        selectors[11] = HybridAgileHandler.executeSwap.selector;
+        selectors[12] = HybridAgileHandler.executeTimelockDelay.selector;
+        selectors[13] = HybridAgileHandler.attackerFreeze.selector;
+        selectors[14] = HybridAgileHandler.attackerProposeSwapWithOwnKey.selector;
+        selectors[15] = HybridAgileHandler.attackerTryInvalidPolicyProposals.selector;
+        selectors[16] = HybridAgileHandler.attackerTryDailyTx.selector;
+        selectors[17] = HybridAgileHandler.attackerTryValidateFrame.selector;
+        selectors[18] = HybridAgileHandler.attackerTryCancelOrUnfreeze.selector;
 
         targetContract(address(handler));
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
@@ -999,7 +1363,7 @@ contract HybridAgileInvariantTest is Test {
     }
 
     /// @notice S2: Installed required slots always satisfy `2 <= slotCount <= 4`, >= 2 distinct assumption
-    ///         classes, >= 1 PQ class (LATTICE or HASH), unique signers, unique frame keys, and SLH-DSA emergency key.
+    ///         classes, >= 1 PQ class (LATTICE or HASH), unique signers, unique frame keys, and distinct SLH-DSA emergency key.
     /// forge-config: default.invariant.runs = 256
     /// forge-config: default.invariant.depth = 64
     function invariant_S2_installedSlotsAlwaysCrossClassAndPQ() public view {
@@ -1015,28 +1379,38 @@ contract HybridAgileInvariantTest is Test {
         );
         assertGe(policy.emergencySigner.length, 20, "S2: emergency signer too short");
 
+        _assertInstalledSlotsS2(policy.slotCount, keccak256(policy.emergencySigner));
+    }
+
+    function _assertInstalledSlotsS2(uint8 slotCount, bytes32 emergHash) internal view {
         uint8 classMask = 0;
-        bytes32[] memory signerHashes = new bytes32[](policy.slotCount);
-        IHybridAgileValidator.SlotConfig[] memory cfgs = new IHybridAgileValidator.SlotConfig[](policy.slotCount);
+        bytes32[] memory signerHashes = new bytes32[](slotCount);
+        address[] memory frameVerifiers = new address[](slotCount);
+        bytes32[] memory frameKeys = new bytes32[](slotCount);
 
-        for (uint8 i = 0; i < policy.slotCount; ++i) {
-            IHybridAgileValidator.SlotState memory st = validator.getSlot(address(account), i);
-            cfgs[i] = st.config;
-            assertTrue(st.config.family != IHybridAgileValidator.AlgoFamily.NONE, "S2: slot family NONE");
-            assertGe(st.config.signer.length, 20, "S2: slot signer too short");
+        for (uint8 i = 0; i < slotCount; ++i) {
+            IHybridAgileValidator.SlotConfig memory cfg = validator.getSlot(address(account), i).config;
+            assertTrue(cfg.family != IHybridAgileValidator.AlgoFamily.NONE, "S2: slot family NONE");
+            assertGe(cfg.signer.length, 20, "S2: slot signer too short");
 
-            IHybridAgileValidator.AssumptionClass cls = HybridPolicyLib.assumptionClass(st.config.family);
+            IHybridAgileValidator.AssumptionClass cls = HybridPolicyLib.assumptionClass(cfg.family);
             if (cls == IHybridAgileValidator.AssumptionClass.ECC) classMask |= 1;
             else if (cls == IHybridAgileValidator.AssumptionClass.LATTICE) classMask |= 2;
             else if (cls == IHybridAgileValidator.AssumptionClass.HASH) classMask |= 4;
 
-            bytes32 sh = keccak256(st.config.signer);
+            bytes32 sh = keccak256(cfg.signer);
+            assertTrue(sh != emergHash, "S2: emergencySigner matches installed slot signer");
             signerHashes[i] = sh;
+            frameVerifiers[i] = cfg.frameVerifier;
+            frameKeys[i] = cfg.frameKey;
+        }
+
+        for (uint8 i = 0; i < slotCount; ++i) {
             for (uint8 j = 0; j < i; ++j) {
-                assertTrue(signerHashes[j] != sh, "S2: duplicate slot signer");
-                if (st.config.frameVerifier != address(0)) {
+                assertTrue(signerHashes[j] != signerHashes[i], "S2: duplicate slot signer");
+                if (frameVerifiers[i] != address(0)) {
                     assertFalse(
-                        cfgs[j].frameVerifier == st.config.frameVerifier && cfgs[j].frameKey == st.config.frameKey,
+                        frameVerifiers[j] == frameVerifiers[i] && frameKeys[j] == frameKeys[i],
                         "S2: duplicate frame key"
                     );
                 }
@@ -1102,7 +1476,7 @@ contract HybridAgileInvariantTest is Test {
     }
 
     /// @notice Monotonicity: `policyEpoch` NEVER decreases across swaps, reverts, or uninstall/reinstall cycles,
-    ///         and `timelockDelay` always respects `MIN_TIMELOCK_DELAY (1 hours)`.
+    ///         and `timelockDelay` always respects `[MIN_TIMELOCK_DELAY (1 hours), MAX_TIMELOCK_DELAY (30 days)]`.
     /// forge-config: default.invariant.runs = 256
     /// forge-config: default.invariant.depth = 64
     function invariant_policyEpochNeverDecreases() public view {
@@ -1111,12 +1485,15 @@ contract HybridAgileInvariantTest is Test {
         IHybridAgileValidator.PolicyView memory policy = validator.getPolicy(address(account));
         assertGe(policy.policyEpoch, handler.ghostMaxEpoch(), "policyEpoch below observed maximum");
         assertGe(policy.timelockDelay, HybridPolicyLib.MIN_TIMELOCK_DELAY, "timelockDelay below 1 hour floor");
+        assertLe(policy.timelockDelay, HybridPolicyLib.MAX_TIMELOCK_DELAY, "timelockDelay above 30 day cap");
     }
 
     function afterInvariant() public view {
         IHybridAgileValidator.PolicyView memory policy = validator.getPolicy(address(account));
         console2.log("=== HybridAgileInvariant Action Summary (last run) ===");
         console2.log("finalPolicyEpoch:", policy.policyEpoch);
+        console2.log("finalOwnerNonce:", policy.ownerNonce);
+        console2.log("finalEmergencyNonce:", policy.emergencyNonce);
         console2.log("ghostClassicalRetired:", handler.ghostClassicalRetired());
         console2.log("ownerFreeze:", handler.callsOwnerFreeze());
         console2.log("ownerUnfreeze:", handler.callsOwnerUnfreeze());
@@ -1137,5 +1514,7 @@ contract HybridAgileInvariantTest is Test {
         console2.log("attackerTryValidateFrame:", handler.callsAttackerTryValidateFrame());
         console2.log("attackerTryCancelOrUnfreeze:", handler.callsAttackerTryCancelOrUnfreeze());
         console2.log("s6ReinstallEccBlocked:", handler.callsS6ReinstallEccBlocked());
+        console2.log("invalidPolicyProbesBlocked:", handler.callsInvalidPolicyProbesBlocked());
+        console2.log("emergencyFrontRunSurvived:", handler.callsEmergencyFrontRunSurvived());
     }
 }

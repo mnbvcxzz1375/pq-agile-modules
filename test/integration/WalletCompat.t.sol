@@ -248,7 +248,11 @@ contract WalletCompatTest is Test {
         bytes32 msgHash = keccak256("wallet-compat-isolation-hash");
 
         // 1. Freeze Slot 1 on Wallet A (ozWallet).
-        bytes32 freezeDigestA = sharedValidator.controlDigest(address(ozWallet), sharedValidator.actionHashFreeze(1));
+        bytes32 freezeDigestA = sharedValidator.controlDigest(
+            address(ozWallet),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            sharedValidator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         sharedValidator.freeze(
             address(ozWallet), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signEcdsa(A_EMERG_PK, freezeDigestA)
         );
@@ -287,8 +291,11 @@ contract WalletCompatTest is Test {
             frameKey: bytes32(0),
             family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
         });
-        bytes32 propDigestA =
-            sharedValidator.controlDigest(address(ozWallet), sharedValidator.actionHashProposeSwap(1, swapSlotA));
+        bytes32 propDigestA = sharedValidator.controlDigest(
+            address(ozWallet),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            sharedValidator.actionHashProposeSwap(1, swapSlotA, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         sharedValidator.proposeSwap(
             address(ozWallet),
             1,
@@ -298,15 +305,18 @@ contract WalletCompatTest is Test {
         );
         skip(48 hours);
         sharedValidator.executeSwap(address(ozWallet));
-        bytes32 confirmDigestA =
-            sharedValidator.controlDigest(address(ozWallet), sharedValidator.actionHashConfirmSwap());
+        bytes32 confirmDigestA = sharedValidator.controlDigest(
+            address(ozWallet), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, sharedValidator.actionHashConfirmSwap()
+        );
         sharedValidator.confirmSwap(address(ozWallet), _signTwoSlots(A_ECC_PK, A_SWAP_PQ_PK, confirmDigestA));
 
-        // Verify Wallet A advanced epoch=1, controlNonce=3, while Wallet B remains at epoch=0, controlNonce=0!
+        // Verify Wallet A advanced epoch=1, ownerNonce=1, emergencyNonce=2, while Wallet B remains at 0/0/0!
         assertEq(sharedValidator.getPolicy(address(ozWallet)).policyEpoch, 1);
-        assertEq(sharedValidator.getPolicy(address(ozWallet)).controlNonce, 3);
+        assertEq(sharedValidator.getPolicy(address(ozWallet)).ownerNonce, 1);
+        assertEq(sharedValidator.getPolicy(address(ozWallet)).emergencyNonce, 2);
         assertEq(sharedValidator.getPolicy(address(mockWallet)).policyEpoch, 0);
-        assertEq(sharedValidator.getPolicy(address(mockWallet)).controlNonce, 0);
+        assertEq(sharedValidator.getPolicy(address(mockWallet)).ownerNonce, 0);
+        assertEq(sharedValidator.getPolicy(address(mockWallet)).emergencyNonce, 0);
         assertEq(
             uint8(sharedValidator.getSlot(address(mockWallet), 1).config.family),
             uint8(IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA)
@@ -328,8 +338,11 @@ contract WalletCompatTest is Test {
             frameKey: bytes32(0),
             family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
         });
-        bytes32 propRetireB =
-            sharedValidator.controlDigest(address(mockWallet), sharedValidator.actionHashProposeSwap(0, retireSlotB));
+        bytes32 propRetireB = sharedValidator.controlDigest(
+            address(mockWallet),
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
+            sharedValidator.actionHashProposeSwap(0, retireSlotB, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
         sharedValidator.proposeSwap(
             address(mockWallet),
             0,

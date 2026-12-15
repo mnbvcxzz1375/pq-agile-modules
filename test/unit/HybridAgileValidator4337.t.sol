@@ -30,10 +30,13 @@ contract HybridAgileValidatorHarness is HybridAgileValidator {
         _getStorage().accounts[account].slots[index].status = status;
     }
 
-    function setTombstonesForTest(address account, bool classicalRetired, uint64 controlNonce) external {
+    function setTombstonesForTest(address account, bool classicalRetired, uint64 ownerNonce, uint64 emergencyNonce)
+        external
+    {
         AccountState storage acct = _getStorage().accounts[account];
         acct.classicalRetired = classicalRetired;
-        acct.controlNonce = controlNonce;
+        acct.ownerNonce = ownerNonce;
+        acct.emergencyNonce = emergencyNonce;
     }
 }
 
@@ -278,7 +281,8 @@ contract HybridAgileValidator4337Test is Test {
         assertEq(policy.installCount, 1);
         assertEq(policy.slotCount, 2);
         assertEq(policy.policyEpoch, 0);
-        assertEq(policy.controlNonce, 0);
+        assertEq(policy.ownerNonce, 0);
+        assertEq(policy.emergencyNonce, 0);
         assertEq(policy.timelockDelay, 48 hours);
         assertFalse(policy.classicalRetired);
         assertEq(policy.emergencySigner, cfg.emergencySigner);
@@ -297,6 +301,12 @@ contract HybridAgileValidator4337Test is Test {
         vm.prank(accountA);
         validator.onInstall("");
 
+        assertEq(validator.getPolicy(accountA).installCount, 2);
+
+        // 2b. Third install with empty data reverts (ref-count capped at the 2 supported module types)
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.AlreadyInitialized.selector, accountA));
+        vm.prank(accountA);
+        validator.onInstall("");
         assertEq(validator.getPolicy(accountA).installCount, 2);
 
         // 3. First uninstall (e.g., Type 11 removed): installCount -> 1, slots intact & validateUserOp still passes
@@ -369,6 +379,15 @@ contract HybridAgileValidator4337Test is Test {
         vm.prank(accountA);
         validator.onInstall(abi.encode(_defaultInitConfig(30 minutes)));
 
+        // Timelock delay above MAX_TIMELOCK_DELAY (30 days) reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.TimelockDelayTooLong.selector, uint64(30 days + 1), uint64(30 days)
+            )
+        );
+        vm.prank(accountA);
+        validator.onInstall(abi.encode(_defaultInitConfig(30 days + 1)));
+
         // Non-zero valid timelock delay succeeds
         bytes memory initData = abi.encode(_defaultInitConfig(2 hours));
         vm.prank(accountA);
@@ -416,11 +435,48 @@ contract HybridAgileValidator4337Test is Test {
         );
         vm.prank(accountA);
         validator.onInstall(abi.encode(badEmergency));
+
+        // 4. Emergency signer matching any slot signer reverts with EmergencySignerMatchesSlot
+        IHybridAgileValidator.InitConfig memory emergMatchesSlot = _defaultInitConfig(0);
+        emergMatchesSlot.emergencySigner = emergMatchesSlot.slots[1].signer;
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.EmergencySignerMatchesSlot.selector, uint8(1)));
+        vm.prank(accountA);
+        validator.onInstall(abi.encode(emergMatchesSlot));
+
+        // 5. Bare 20-byte EOA signer for a PQ slot or emergencySigner reverts PostQuantumEOASignerNotAllowed
+        IHybridAgileValidator.InitConfig memory pqEoaSlot = _defaultInitConfig(0);
+        pqEoaSlot.slots[1].signer = abi.encodePacked(pqSigner);
+        vm.expectRevert(IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector);
+        vm.prank(accountA);
+        validator.onInstall(abi.encode(pqEoaSlot));
+
+        IHybridAgileValidator.InitConfig memory pqEoaEmerg = _defaultInitConfig(0);
+        pqEoaEmerg.emergencySigner = abi.encodePacked(emergencySignerAddr);
+        vm.expectRevert(IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector);
+        vm.prank(accountA);
+        validator.onInstall(abi.encode(pqEoaEmerg));
+
+        // 5b. 20-byte deployed ERC-1271 contract signer IS allowed for a PQ slot
+        MockERC1271Signer pqSmartContract = new MockERC1271Signer(pqSigner);
+        IHybridAgileValidator.InitConfig memory pqContractCfg = _defaultInitConfig(0);
+        pqContractCfg.slots[1].signer = abi.encodePacked(address(pqSmartContract));
+        vm.prank(accountB);
+        validator.onInstall(abi.encode(pqContractCfg));
+        assertTrue(validator.isInitialized(accountB));
+
+        // 6. Pure-PQ initial install immediately latches classicalRetired = true (S6)
+        vm.expectEmit(true, false, false, true, address(validator));
+        emit IHybridAgileValidator.ValidatorInstalled(accountA, 0, 2, 48 hours);
+        vm.expectEmit(true, false, false, true, address(validator));
+        emit IHybridAgileValidator.ClassicalPermanentlyRetired(accountA, 0);
+        vm.prank(accountA);
+        validator.onInstall(abi.encode(_pqOnlyInitConfig(0)));
+        assertTrue(validator.getPolicy(accountA).classicalRetired);
     }
 
     function test_tombstones_persistClassicalRetiredEpochAndControlNonceAcrossUninstall() public {
         _installDefault(accountA);
-        validator.setTombstonesForTest(accountA, true, 9);
+        validator.setTombstonesForTest(accountA, true, 9, 4);
 
         vm.prank(accountA);
         validator.onUninstall("");
@@ -429,7 +485,8 @@ contract HybridAgileValidator4337Test is Test {
         IHybridAgileValidator.PolicyView memory afterUninstall = validator.getPolicy(accountA);
         assertEq(afterUninstall.installCount, 0);
         assertEq(afterUninstall.policyEpoch, 1);
-        assertEq(afterUninstall.controlNonce, 9);
+        assertEq(afterUninstall.ownerNonce, 9);
+        assertEq(afterUninstall.emergencyNonce, 4);
         assertTrue(afterUninstall.classicalRetired);
 
         // Reinstall with CLASSICAL_ECC reverts with ClassicalRetired (S6)
@@ -446,7 +503,8 @@ contract HybridAgileValidator4337Test is Test {
         IHybridAgileValidator.PolicyView memory afterReinstall = validator.getPolicy(accountA);
         assertEq(afterReinstall.installCount, 1);
         assertEq(afterReinstall.policyEpoch, 1);
-        assertEq(afterReinstall.controlNonce, 9);
+        assertEq(afterReinstall.ownerNonce, 9);
+        assertEq(afterReinstall.emergencyNonce, 4);
         assertTrue(afterReinstall.classicalRetired);
         assertEq(afterReinstall.timelockDelay, 1 hours);
     }
@@ -654,6 +712,32 @@ contract HybridAgileValidator4337Test is Test {
                 ERC4337Utils.SIG_VALIDATION_FAILED
             );
         }
+
+        // ABI-aliasing memory bomb: arrayLen == 200 all pointing to a single 32 KB blob (would OOG abi.decode!).
+        // Zero-copy calldata slicer rejects in O(1) without allocating memory or reverting (S9).
+        uint256 aliasCount = 200;
+        uint256 blobLen = 32_768;
+        bytes memory bomb = new bytes(64 + aliasCount * 32 + 32 + blobLen);
+        assembly ("memory-safe") {
+            let p := add(bomb, 32)
+            mstore(p, 0x20)
+            mstore(add(p, 32), aliasCount)
+            let targetRelOffset := mul(aliasCount, 32)
+            for { let i := 0 } lt(i, aliasCount) { i := add(i, 1) } {
+                mstore(add(add(p, 64), mul(i, 32)), targetRelOffset)
+            }
+            mstore(add(add(p, 64), targetRelOffset), blobLen)
+        }
+
+        uint256 g0 = gasleft();
+        vm.prank(accountA);
+        uint256 bombRes = validator.validateUserOp(_makeUserOp(accountA, bomb), userOpHash);
+        uint256 bombGas = g0 - gasleft();
+        assertEq(bombRes, ERC4337Utils.SIG_VALIDATION_FAILED);
+        assertLt(bombGas, 250_000, "ABI-aliasing memory bomb consumed excessive gas");
+
+        vm.prank(accountA);
+        assertEq(validator.isValidSignatureWithSender(dappSender, userOpHash, bomb), ERC1271_INVALID);
     }
 
     function test_validateUserOp_rejectsMalformedVerifierReturndata() public {
@@ -895,19 +979,25 @@ contract HybridAgileValidator4337Test is Test {
             MessageHashUtils.toTypedDataHash(domain, expected1271Struct)
         );
 
-        // ControlAction digest
-        bytes32 freezeHash = validator.actionHashFreeze(1);
+        // ControlAction digest (EMERGENCY and ALL_ORIGINAL bind authKind and independent nonces)
+        bytes32 freezeEmergHash = validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY);
+        bytes32 freezeAllHash = validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.ALL_ORIGINAL);
+        assertTrue(freezeEmergHash != freezeAllHash);
         bytes32 expectedCtrlStruct = keccak256(
             abi.encode(
-                keccak256("ControlAction(address account,uint64 policyEpoch,uint64 controlNonce,bytes32 actionHash)"),
+                keccak256(
+                    "ControlAction(address account,uint64 policyEpoch,uint8 authKind,uint64 nonce,bytes32 actionHash)"
+                ),
                 accountA,
                 uint64(0),
+                uint8(IHybridAgileValidator.AuthKind.EMERGENCY),
                 uint64(0),
-                freezeHash
+                freezeEmergHash
             )
         );
         assertEq(
-            validator.controlDigest(accountA, freezeHash), MessageHashUtils.toTypedDataHash(domain, expectedCtrlStruct)
+            validator.controlDigest(accountA, IHybridAgileValidator.AuthKind.EMERGENCY, freezeEmergHash),
+            MessageHashUtils.toTypedDataHash(domain, expectedCtrlStruct)
         );
 
         // Distinct canonical action hashes across all 8 signed control actions
@@ -917,10 +1007,12 @@ contract HybridAgileValidator4337Test is Test {
             frameKey: bytes32(0),
             family: IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC
         });
-        bytes32[8] memory hashes = [
-            validator.actionHashFreeze(0),
+        bytes32[10] memory hashes = [
+            validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY),
+            validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL),
             validator.actionHashUnfreeze(0),
-            validator.actionHashProposeSwap(0, sampleSlot),
+            validator.actionHashProposeSwap(0, sampleSlot, IHybridAgileValidator.AuthKind.EMERGENCY),
+            validator.actionHashProposeSwap(0, sampleSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL),
             validator.actionHashCancelSwap(),
             validator.actionHashConfirmSwap(),
             validator.actionHashRevertSwap(),
@@ -939,7 +1031,9 @@ contract HybridAgileValidator4337Test is Test {
         }
     }
 
-    function test_stub_validateFrameReturnsZero() public view {
+    function test_validateFrame_returnsZeroWhenNotInVerifyFrame() public view {
         assertEq(validator.validateFrame(""), FrameConstants.APPROVE_NONE);
+        assertEq(validator.validateFrame(hex"00"), FrameConstants.APPROVE_NONE);
+        assertEq(validator.validateFrame(hex"ff"), FrameConstants.APPROVE_NONE);
     }
 }

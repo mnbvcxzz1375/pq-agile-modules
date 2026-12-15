@@ -245,7 +245,11 @@ contract Scenarios8141Test is Test {
         assertEq(mockTarget.value(), 0);
 
         // 2. Emergency key freezes Slot 1 immediately -> even with BOTH original claims, verify() fails (S1).
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signEcdsa(EMERGENCY1_PK, freezeDigest)
@@ -262,8 +266,11 @@ contract Scenarios8141Test is Test {
         // 3. Emergency key proposes swapping Slot 1 to new leanSPHINCS key.
         IHybridAgileValidator.SlotConfig memory newSphincsSlot =
             _sphincsSlot(sphincsV2Signer, bytes12("sphincs-0002"), SPHINCS_V2_FRAME_KEY);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, newSphincsSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, newSphincsSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         validator.proposeSwap(
             address(account),
@@ -292,7 +299,9 @@ contract Scenarios8141Test is Test {
         account.verify(abi.encodePacked(address(validator)));
 
         // 5. Owner confirms swap with ECDSA + new leanSPHINCS slot key -> Slot 1 becomes ACTIVE.
-        bytes32 confirmDigest = validator.controlDigest(address(account), validator.actionHashConfirmSwap());
+        bytes32 confirmDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashConfirmSwap()
+        );
         vm.prank(relayer);
         validator.confirmSwap(address(account), _signTwoSlots(ECC_PK, SPHINCS_V2_PK, confirmDigest));
         assertEq(uint8(validator.getSlot(address(account), 1).status), uint8(IHybridAgileValidator.SlotStatus.ACTIVE));
@@ -323,7 +332,11 @@ contract Scenarios8141Test is Test {
 
     function test_8141_scenario2_stolenEmergencyKey_ownerCancels() public {
         // 1. Stolen emergency key freezes Slot 1 and proposes swapping Slot 1 to attacker's leanSPHINCS key.
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signEcdsa(EMERGENCY1_PK, freezeDigest)
@@ -331,8 +344,11 @@ contract Scenarios8141Test is Test {
 
         IHybridAgileValidator.SlotConfig memory attackerSlot =
             _sphincsSlot(attackerSphincsSigner, bytes12("sphincs-bad1"), ATTACKER_SPHINCS_FRAME_KEY);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, attackerSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         validator.proposeSwap(
             address(account),
@@ -343,17 +359,22 @@ contract Scenarios8141Test is Test {
         );
 
         // 2. Owner cancels swap, unfreezes Slot 1, and rotates emergency key to emergency2 (all original slots).
-        bytes32 cancelDigest = validator.controlDigest(address(account), validator.actionHashCancelSwap());
+        bytes32 cancelDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashCancelSwap()
+        );
         vm.prank(relayer);
         validator.cancelSwap(address(account), _signTwoSlots(ECC_PK, SPHINCS_V1_PK, cancelDigest));
 
-        bytes32 unfreezeDigest = validator.controlDigest(address(account), validator.actionHashUnfreeze(1));
+        bytes32 unfreezeDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashUnfreeze(1)
+        );
         vm.prank(relayer);
         validator.unfreeze(address(account), 1, _signTwoSlots(ECC_PK, SPHINCS_V1_PK, unfreezeDigest));
 
         bytes memory newEmergSigner = _erc7913Signer(emergency2Addr, bytes12("slh-emerg-02"));
         bytes32 rotateDigest = validator.controlDigest(
             address(account),
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
             validator.actionHashRotateEmergencyKey(newEmergSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
         );
         vm.prank(relayer);
@@ -363,9 +384,14 @@ contract Scenarios8141Test is Test {
             IHybridAgileValidator.AlgoFamily.HASH_SLHDSA,
             _signTwoSlots(ECC_PK, SPHINCS_V1_PK, rotateDigest)
         );
+        assertEq(keccak256(validator.getPolicy(address(account)).emergencySigner), keccak256(newEmergSigner));
 
         // 3. Old emergency key is rejected.
-        bytes32 oldEmergDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 oldEmergDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.freeze(
@@ -391,8 +417,11 @@ contract Scenarios8141Test is Test {
         // 1. Stolen emergency key proposes swapping Slot 1 to attacker's leanSPHINCS key.
         IHybridAgileValidator.SlotConfig memory attackerSlot =
             _sphincsSlot(attackerSphincsSigner, bytes12("sphincs-bad1"), ATTACKER_SPHINCS_FRAME_KEY);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, attackerSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         validator.proposeSwap(
             address(account),
@@ -423,8 +452,11 @@ contract Scenarios8141Test is Test {
 
         // 4. Attacker cannot propose a 2nd swap to take over Slot 0 while an unconfirmed swap exists (S3).
         IHybridAgileValidator.SlotConfig memory secondSwapSlot = _latticeFrameSlot();
-        bytes32 secondProposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(0, secondSwapSlot));
+        bytes32 secondProposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(0, secondSwapSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
         validator.proposeSwap(
@@ -436,7 +468,9 @@ contract Scenarios8141Test is Test {
         );
 
         // 5. Owner returns, calls revertSwap with ECDSA + original Slot 1 key, and rotates emergency key.
-        bytes32 revertDigest = validator.controlDigest(address(account), validator.actionHashRevertSwap());
+        bytes32 revertDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashRevertSwap()
+        );
         vm.prank(relayer);
         validator.revertSwap(address(account), _signTwoSlots(ECC_PK, SPHINCS_V1_PK, revertDigest));
         assertEq(validator.getPolicy(address(account)).policyEpoch, 2);
@@ -446,6 +480,7 @@ contract Scenarios8141Test is Test {
         bytes memory newEmergSigner = _erc7913Signer(emergency2Addr, bytes12("slh-emerg-02"));
         bytes32 rotateDigest = validator.controlDigest(
             address(account),
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
             validator.actionHashRotateEmergencyKey(newEmergSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
         );
         vm.prank(relayer);
@@ -454,6 +489,19 @@ contract Scenarios8141Test is Test {
             newEmergSigner,
             IHybridAgileValidator.AlgoFamily.HASH_SLHDSA,
             _signTwoSlots(ECC_PK, SPHINCS_V1_PK, rotateDigest)
+        );
+        assertEq(keccak256(validator.getPolicy(address(account)).emergencySigner), keccak256(newEmergSigner));
+
+        // 5b. Old emergency key is immediately rejected post-rotation.
+        bytes32 oldEmergDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
+        vm.prank(relayer);
+        vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
+        validator.freeze(
+            address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signEcdsa(EMERGENCY1_PK, oldEmergDigest)
         );
 
         // 6. Normal EIP-8141 frame tx with restored original keys approves & executes.
@@ -473,7 +521,11 @@ contract Scenarios8141Test is Test {
 
     function test_8141_scenario4_singleCompromisedFamilyCannotCancel() public {
         // 1. Owner freezes Slot 1 and proposes swapping Slot 1 to new leanSPHINCS key.
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signEcdsa(EMERGENCY1_PK, freezeDigest)
@@ -481,8 +533,11 @@ contract Scenarios8141Test is Test {
 
         IHybridAgileValidator.SlotConfig memory newSphincsSlot =
             _sphincsSlot(sphincsV2Signer, bytes12("sphincs-0002"), SPHINCS_V2_FRAME_KEY);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, newSphincsSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, newSphincsSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(relayer);
         validator.proposeSwap(
             address(account),
@@ -493,12 +548,16 @@ contract Scenarios8141Test is Test {
         );
 
         // 2. Attacker with compromised Slot 1 key alone (bogus ECDSA) cannot cancelSwap or unfreeze(1) (S5).
-        bytes32 cancelDigest = validator.controlDigest(address(account), validator.actionHashCancelSwap());
+        bytes32 cancelDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashCancelSwap()
+        );
         vm.prank(relayer);
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.cancelSwap(address(account), _signTwoSlots(BOGUS_ECC_PK, SPHINCS_V1_PK, cancelDigest));
 
-        bytes32 unfreezeDigest = validator.controlDigest(address(account), validator.actionHashUnfreeze(1));
+        bytes32 unfreezeDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashUnfreeze(1)
+        );
         vm.prank(relayer);
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.unfreeze(address(account), 1, _signTwoSlots(BOGUS_ECC_PK, SPHINCS_V1_PK, unfreezeDigest));
@@ -519,8 +578,11 @@ contract Scenarios8141Test is Test {
     function test_8141_scenario5_qDayRetireClassical_twoPqFrameClaims() public {
         // 1. Owner proposes replacing Slot 0 (SECP256K1_VERIFIER) with a second PQ class verifier (LATTICE_MLDSA).
         IHybridAgileValidator.SlotConfig memory latticeSlot = _latticeFrameSlot();
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(0, latticeSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
+            validator.actionHashProposeSwap(0, latticeSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
         vm.prank(relayer);
         validator.proposeSwap(
             address(account),

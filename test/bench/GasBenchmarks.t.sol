@@ -34,9 +34,10 @@ import {PQFixtureHelper} from "../helpers/PQFixtureHelper.sol";
 import {MockFrameEnv} from "../mocks/MockFrameEnv.sol";
 import {MockTarget} from "../mocks/MockTarget.sol";
 
-/// @dev Measures pure EVM execution gas inside a fresh isolated transaction so BOTH `view` (`STATICCALL`)
-///      and mutable (`CALL`) targets start with cold EIP-2929 access sets without double-counting the
-///      21,000 base transaction gas or 4/16 calldata intrinsic gas inside `execGas`.
+/// @dev Measures pure EVM execution gas inside a fresh isolated transaction (`isolate = true`) so BOTH `view`
+///      (`STATICCALL`) and mutable (`CALL`) targets start with cold EIP-2929 access sets without double-counting the
+///      21,000 base transaction gas, 4/16 calldata intrinsic gas, or 8–32 KB caller calldata-copy/memory-expansion
+///      overhead inside `execGas`.
 contract GasMeter {
     Vm private constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
@@ -44,20 +45,44 @@ contract GasMeter {
         external
         returns (uint256 execGas, bool ok, bytes memory ret)
     {
+        bytes memory data = callData;
         VM.prank(caller);
         uint256 g0 = gasleft();
-        (ok, ret) = target.call(callData);
+        assembly ("memory-safe") {
+            ok := call(gas(), target, 0, add(data, 32), mload(data), 0, 0)
+        }
         execGas = g0 - gasleft();
+
+        uint256 rlen;
+        assembly ("memory-safe") {
+            rlen := returndatasize()
+        }
+        ret = new bytes(rlen);
+        assembly ("memory-safe") {
+            returndatacopy(add(ret, 32), 0, rlen)
+        }
     }
 
     function measureStaticCall(address caller, address target, bytes calldata callData)
         external
         returns (uint256 execGas, bool ok, bytes memory ret)
     {
+        bytes memory data = callData;
         VM.prank(caller);
         uint256 g0 = gasleft();
-        (ok, ret) = target.staticcall(callData);
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), target, add(data, 32), mload(data), 0, 0)
+        }
         execGas = g0 - gasleft();
+
+        uint256 rlen;
+        assembly ("memory-safe") {
+            rlen := returndatasize()
+        }
+        ret = new bytes(rlen);
+        assembly ("memory-safe") {
+            returndatacopy(add(ret, 32), 0, rlen)
+        }
     }
 }
 
@@ -98,7 +123,7 @@ contract GasBenchmarksTest is Test {
     uint256 internal constant EIP7976_FLOOR_PER_TOKEN = 16; // 64 gas / nonzero B, 16 gas / zero B
 
     string internal constant NOTE_8141_ESTIMATE =
-        "estimated under MockFrameEnv; excludes native protocol verifiers (3,000 + 21,200 gas)";
+        "estimated under MockFrameEnv; VERIFY-frame calldata only (excludes 5,875 B PROOF-frame calldata and 3,000 + 21,200 gas native verifiers)";
 
     bytes32 internal immutable SINGLE_DEFAULT_MODE = Mode.unwrap(
         ERC7579Utils.encodeMode(
@@ -467,7 +492,11 @@ contract GasBenchmarksTest is Test {
     function _benchControlFreeze() internal returns (BenchResult memory) {
         _initAccount(_ecdsaMlDsaConfig());
 
-        bytes32 digest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 digest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         bytes memory sig = _slhDsaSig("s1_freeze1_emerg1", digest);
         bytes memory callData = abi.encodeCall(
             IHybridAgileValidator.freeze, (address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, sig)
@@ -476,7 +505,7 @@ contract GasBenchmarksTest is Test {
         (uint256 execGas, bool ok,) = gasMeter.measureCall(RELAYER, address(validator), callData);
         assertTrue(ok, "freeze reverted");
         assertEq(uint8(validator.getSlot(address(account), 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
-        assertEq(validator.getPolicy(address(account)).controlNonce, 1);
+        assertEq(validator.getPolicy(address(account)).emergencyNonce, 1);
 
         return _buildResult(
             "Control: freeze (SLH-DSA-128s emergency)", execGas, callData, "real Skale SLH-DSA-128s direct call"
@@ -487,7 +516,11 @@ contract GasBenchmarksTest is Test {
         _initAccount(_ecdsaMlDsaConfig());
 
         IHybridAgileValidator.SlotConfig memory targetSlot = _slhDsaSlot(attackerSlhPk);
-        bytes32 digest = validator.controlDigest(address(account), validator.actionHashProposeSwap(1, targetSlot));
+        bytes32 digest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, targetSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         bytes memory sig = _slhDsaSig("s3_propose_attacker_emerg1", digest);
         bytes memory callData = abi.encodeCall(
             IHybridAgileValidator.proposeSwap,
@@ -497,7 +530,7 @@ contract GasBenchmarksTest is Test {
         (uint256 execGas, bool ok,) = gasMeter.measureCall(RELAYER, address(validator), callData);
         assertTrue(ok, "proposeSwap reverted");
         assertTrue(validator.getPolicy(address(account)).pendingSwap.active);
-        assertEq(validator.getPolicy(address(account)).controlNonce, 1);
+        assertEq(validator.getPolicy(address(account)).emergencyNonce, 1);
 
         return _buildResult(
             "Control: proposeSwap (SLH-DSA-128s emergency)", execGas, callData, "real Skale SLH-DSA-128s direct call"
@@ -508,8 +541,11 @@ contract GasBenchmarksTest is Test {
         _initAccount(_ecdsaMlDsaConfig());
 
         IHybridAgileValidator.SlotConfig memory targetSlot = _slhDsaSlot(attackerSlhPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, targetSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, targetSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -541,14 +577,22 @@ contract GasBenchmarksTest is Test {
     function _benchControlConfirmSwap() internal returns (BenchResult memory) {
         _initAccount(_ecdsaMlDsaConfig());
 
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _slhDsaSig("s1_freeze1_emerg1", freezeDigest)
         );
 
         IHybridAgileValidator.SlotConfig memory slhSlot = _slhDsaSlot(slotHashPqPk);
-        bytes32 proposeDigest = validator.controlDigest(address(account), validator.actionHashProposeSwap(1, slhSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, slhSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -561,7 +605,9 @@ contract GasBenchmarksTest is Test {
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         validator.executeSwap(address(account));
 
-        bytes32 confirmDigest = validator.controlDigest(address(account), validator.actionHashConfirmSwap());
+        bytes32 confirmDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashConfirmSwap()
+        );
         bytes memory sigs =
             _encodeTwoSigs(_signEcdsa(OWNER_ECC_PK, confirmDigest), _slhDsaSig("s1_confirm_slotHashPQ", confirmDigest));
         bytes memory callData = abi.encodeCall(IHybridAgileValidator.confirmSwap, (address(account), sigs));
@@ -579,15 +625,22 @@ contract GasBenchmarksTest is Test {
     function _benchControlCancelSwap() internal returns (BenchResult memory) {
         _initAccount(_ecdsaMlDsaConfig());
 
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _slhDsaSig("s2_freeze1_emerg1", freezeDigest)
         );
 
         IHybridAgileValidator.SlotConfig memory attackerSlot = _slhDsaSlot(attackerSlhPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, attackerSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -597,7 +650,9 @@ contract GasBenchmarksTest is Test {
             _slhDsaSig("s2_propose_attacker_emerg1", proposeDigest)
         );
 
-        bytes32 cancelDigest = validator.controlDigest(address(account), validator.actionHashCancelSwap());
+        bytes32 cancelDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashCancelSwap()
+        );
         bytes memory sigs =
             _encodeTwoSigs(_signEcdsa(OWNER_ECC_PK, cancelDigest), _mlDsaEnvelope("s2_cancel_mldsa1", cancelDigest));
         bytes memory callData = abi.encodeCall(IHybridAgileValidator.cancelSwap, (address(account), sigs));
@@ -605,7 +660,8 @@ contract GasBenchmarksTest is Test {
         (uint256 execGas, bool ok,) = gasMeter.measureCall(RELAYER, address(validator), callData);
         assertTrue(ok, "cancelSwap reverted");
         assertFalse(validator.getPolicy(address(account)).pendingSwap.active);
-        assertEq(validator.getPolicy(address(account)).controlNonce, 3);
+        assertEq(validator.getPolicy(address(account)).ownerNonce, 1);
+        assertEq(validator.getPolicy(address(account)).emergencyNonce, 2);
 
         return
             _buildResult(
@@ -617,8 +673,11 @@ contract GasBenchmarksTest is Test {
         _initAccount(_ecdsaMlDsaConfig());
 
         IHybridAgileValidator.SlotConfig memory attackerSlot = _slhDsaSlot(attackerSlhPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, attackerSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -631,7 +690,9 @@ contract GasBenchmarksTest is Test {
         vm.warp(vm.getBlockTimestamp() + 48 hours);
         validator.executeSwap(address(account));
 
-        bytes32 revertDigest = validator.controlDigest(address(account), validator.actionHashRevertSwap());
+        bytes32 revertDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashRevertSwap()
+        );
         bytes memory sigs =
             _encodeTwoSigs(_signEcdsa(OWNER_ECC_PK, revertDigest), _mlDsaEnvelope("s3_revert_mldsa1", revertDigest));
         bytes memory callData = abi.encodeCall(IHybridAgileValidator.revertSwap, (address(account), sigs));

@@ -271,7 +271,11 @@ contract Scenarios4337Test is Test {
         assertEq(mockTarget.value(), 0);
 
         // 2. Owner uses real SLH-DSA-128s emergency key to freeze Slot 1 immediately.
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _slhDsaSig("s1_freeze1_emerg1", freezeDigest)
@@ -284,8 +288,11 @@ contract Scenarios4337Test is Test {
 
         // 3. Owner uses real SLH-DSA-128s emergency key to proposeSwap(1, slhDsaSlot) (cross-family HASH replacement).
         IHybridAgileValidator.SlotConfig memory slhDsaSlot = _slhDsaSlot(slotHashPqPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, slhDsaSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, slhDsaSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -304,7 +311,9 @@ contract Scenarios4337Test is Test {
         );
 
         // 5. Owner confirms swap with ECDSA + new real SLH-DSA-128s (slotHashPQ) -> Slot 1 becomes ACTIVE.
-        bytes32 confirmDigest = validator.controlDigest(address(account), validator.actionHashConfirmSwap());
+        bytes32 confirmDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashConfirmSwap()
+        );
         vm.prank(RELAYER);
         validator.confirmSwap(
             address(account),
@@ -345,15 +354,22 @@ contract Scenarios4337Test is Test {
 
     function test_scenario2_stolenEmergencyKey_ownerRespondsInTime() public {
         // 1. Stolen real SLH-DSA-128s emergency key freezes Slot 1 and proposes swapping Slot 1 to attacker's key.
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _slhDsaSig("s2_freeze1_emerg1", freezeDigest)
         );
 
         IHybridAgileValidator.SlotConfig memory attackerSlot = _slhDsaSlot(attackerSlhPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, attackerSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -365,7 +381,9 @@ contract Scenarios4337Test is Test {
 
         // 2. Owner responds in time with ALL original slots (ECDSA + real ML-DSA-44):
         //    cancelSwap -> unfreeze(1) -> rotateEmergencyKey(emergency2).
-        bytes32 cancelDigest = validator.controlDigest(address(account), validator.actionHashCancelSwap());
+        bytes32 cancelDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashCancelSwap()
+        );
         vm.prank(RELAYER);
         validator.cancelSwap(
             address(account),
@@ -373,7 +391,9 @@ contract Scenarios4337Test is Test {
         );
         assertFalse(validator.getPolicy(address(account)).pendingSwap.active);
 
-        bytes32 unfreezeDigest = validator.controlDigest(address(account), validator.actionHashUnfreeze(1));
+        bytes32 unfreezeDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashUnfreeze(1)
+        );
         vm.prank(RELAYER);
         validator.unfreeze(
             address(account),
@@ -387,6 +407,7 @@ contract Scenarios4337Test is Test {
         bytes memory emerg2Signer = abi.encodePacked(address(slhAdapter), emergency2Pk);
         bytes32 rotateDigest = validator.controlDigest(
             address(account),
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
             validator.actionHashRotateEmergencyKey(emerg2Signer, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
         );
         vm.prank(RELAYER);
@@ -398,9 +419,14 @@ contract Scenarios4337Test is Test {
                 _signEcdsa(OWNER_ECC_PK, rotateDigest), _mlDsaEnvelope("s2_rotate_emerg2_mldsa1", rotateDigest)
             )
         );
+        assertEq(keccak256(validator.getPolicy(address(account)).emergencySigner), keccak256(emerg2Signer));
 
-        // 3. Old compromised emergency key (`emergency1`) is now rejected even with a fresh nonce-5 real SLH-DSA sig!
-        bytes32 rejectedFreezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        // 3. Old compromised emergency key (`emergency1`) is now rejected even with a fresh emergencyNonce-2 real SLH-DSA sig!
+        bytes32 rejectedFreezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.freeze(
@@ -427,8 +453,11 @@ contract Scenarios4337Test is Test {
     function test_scenario3_stolenEmergencyKey_ownerMissesTimelock_revertsSwap() public {
         // 1. Stolen real SLH-DSA-128s emergency key proposes swapping Slot 1 to attacker's real SLH-DSA key.
         IHybridAgileValidator.SlotConfig memory attackerSlot = _slhDsaSlot(attackerSlhPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, attackerSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, attackerSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -457,8 +486,11 @@ contract Scenarios4337Test is Test {
 
         // 4. Attacker's 2nd proposeSwap (attempting to take over Slot 0) reverts UnconfirmedSwapExists() (S3)!
         IHybridAgileValidator.SlotConfig memory attackerSlot0 = _mlDsaSlot(mldsaKey2.pkHash);
-        bytes32 secondProposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(0, attackerSlot0));
+        bytes32 secondProposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(0, attackerSlot0, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         vm.expectRevert(IHybridAgileValidator.UnconfirmedSwapExists.selector);
         validator.proposeSwap(
@@ -470,7 +502,9 @@ contract Scenarios4337Test is Test {
         );
 
         // 5. Owner returns and reverts swap using ECDSA + original real ML-DSA-44 (`mldsaKey1`), then rotates emergency key.
-        bytes32 revertDigest = validator.controlDigest(address(account), validator.actionHashRevertSwap());
+        bytes32 revertDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashRevertSwap()
+        );
         vm.prank(RELAYER);
         validator.revertSwap(
             address(account),
@@ -487,6 +521,7 @@ contract Scenarios4337Test is Test {
         bytes memory emerg2Signer = abi.encodePacked(address(slhAdapter), emergency2Pk);
         bytes32 rotateDigest = validator.controlDigest(
             address(account),
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
             validator.actionHashRotateEmergencyKey(emerg2Signer, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
         );
         vm.prank(RELAYER);
@@ -497,6 +532,22 @@ contract Scenarios4337Test is Test {
             _encodeTwoSigs(
                 _signEcdsa(OWNER_ECC_PK, rotateDigest), _mlDsaEnvelope("s3_rotate_emerg2_mldsa1", rotateDigest)
             )
+        );
+        assertEq(keccak256(validator.getPolicy(address(account)).emergencySigner), keccak256(emerg2Signer));
+
+        // 5b. Old stolen emergency key (`emergency1`) is immediately rejected post-rotation!
+        bytes32 rejectedFreezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
+        vm.prank(RELAYER);
+        vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
+        validator.freeze(
+            address(account),
+            1,
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            _slhDsaSig("s3_old_emerg1_freeze_rejected", rejectedFreezeDigest)
         );
 
         // 6. Normal EntryPoint.handleOps succeeds at policyEpoch == 2 with ECDSA + original real ML-DSA-44!
@@ -515,15 +566,22 @@ contract Scenarios4337Test is Test {
 
     function test_scenario4_compromisedLatticeAttackerCannotCancelLegitimateSwap() public {
         // 1. Owner uses real SLH-DSA-128s emergency key to freeze Slot 1 and propose swapping Slot 1 -> SLH-DSA.
-        bytes32 freezeDigest = validator.controlDigest(address(account), validator.actionHashFreeze(1));
+        bytes32 freezeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashFreeze(1, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.freeze(
             address(account), 1, IHybridAgileValidator.AuthKind.EMERGENCY, _slhDsaSig("s4_freeze1_emerg1", freezeDigest)
         );
 
         IHybridAgileValidator.SlotConfig memory slhDsaSlot = _slhDsaSlot(slotHashPqPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(1, slhDsaSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.EMERGENCY,
+            validator.actionHashProposeSwap(1, slhDsaSlot, IHybridAgileValidator.AuthKind.EMERGENCY)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
@@ -534,7 +592,9 @@ contract Scenarios4337Test is Test {
         );
 
         // 2. Compromised-lattice attacker tries cancelSwap with real valid ML-DSA-44 sig + bogus ECDSA sig -> reverts (S5)!
-        bytes32 cancelDigest = validator.controlDigest(address(account), validator.actionHashCancelSwap());
+        bytes32 cancelDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashCancelSwap()
+        );
         vm.prank(RELAYER);
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.cancelSwap(
@@ -545,7 +605,9 @@ contract Scenarios4337Test is Test {
         );
 
         // 3. Compromised-lattice attacker also cannot unfreeze Slot 1 without ECDSA (S5).
-        bytes32 unfreezeDigest = validator.controlDigest(address(account), validator.actionHashUnfreeze(1));
+        bytes32 unfreezeDigest = validator.controlDigest(
+            address(account), IHybridAgileValidator.AuthKind.ALL_ORIGINAL, validator.actionHashUnfreeze(1)
+        );
         vm.prank(RELAYER);
         vm.expectRevert(IHybridAgileValidator.UnauthorizedControlAction.selector);
         validator.unfreeze(
@@ -559,7 +621,8 @@ contract Scenarios4337Test is Test {
 
         assertTrue(validator.getPolicy(address(account)).pendingSwap.active);
         assertEq(uint8(validator.getSlot(address(account), 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
-        assertEq(validator.getPolicy(address(account)).controlNonce, 2);
+        assertEq(validator.getPolicy(address(account)).emergencyNonce, 2);
+        assertEq(validator.getPolicy(address(account)).ownerNonce, 0);
     }
 
     // -------------------------------------------------------------------------
@@ -569,8 +632,11 @@ contract Scenarios4337Test is Test {
     function test_scenario5_qDayRetireClassical_blocksReAddingEccEvenAfterUninstall() public {
         // 1. Owner proposes replacing Slot 0 (ECDSA) with real SLH-DSA-128s (`slotHashPQ`) using ECDSA + real ML-DSA-44.
         IHybridAgileValidator.SlotConfig memory slhDsaSlot = _slhDsaSlot(slotHashPqPk);
-        bytes32 proposeDigest =
-            validator.controlDigest(address(account), validator.actionHashProposeSwap(0, slhDsaSlot));
+        bytes32 proposeDigest = validator.controlDigest(
+            address(account),
+            IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
+            validator.actionHashProposeSwap(0, slhDsaSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL)
+        );
         vm.prank(RELAYER);
         validator.proposeSwap(
             address(account),
