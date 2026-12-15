@@ -138,6 +138,10 @@ interface IHybridAgileValidator {
     /// @dev Thrown when only one of `(frameVerifier, frameKey)` is populated (half-configured 8141 slot).
     error MalformedFrameConfig(address frameVerifier, bytes32 frameKey);
 
+    /// @dev Thrown when an enshrined EIP-8141 protocol `frameVerifier` (`SECP256K1_VERIFIER` or
+    ///      `LEANSPHINCS_VERIFIER`) conflicts with the slot's declared `AlgoFamily` assumption class.
+    error FrameVerifierFamilyMismatch(address frameVerifier, AlgoFamily family);
+
     /// @dev Thrown when the emergency key family is not `AlgoFamily.HASH_SLHDSA`.
     error InvalidEmergencyFamily(AlgoFamily family);
 

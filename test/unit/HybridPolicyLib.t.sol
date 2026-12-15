@@ -465,21 +465,47 @@ contract HybridPolicyLibTest is Test {
         vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.DuplicateSigner.selector, uint8(0), uint8(2)));
         harness.validateSlotSet(dupPq, true);
 
-        // Identical non-zero (frameVerifier, frameKey) across distinct signers (gaming 8141 S2)
+        // Identical non-zero (frameVerifier, frameKey) across distinct signers (gaming 8141 S2):
+        // Case A: two HASH slots sharing enshrined (LEANSPHINCS_VERIFIER, sharedFrameKey) in a 3-slot hybrid set
         bytes32 sharedFrameKey = keccak256("shared-frame-key");
-        IHybridAgileValidator.SlotConfig[] memory dupFrame = new IHybridAgileValidator.SlotConfig[](2);
-        dupFrame[0] = _eccSlot(EOA_1, FRAME_SECP256K1, sharedFrameKey);
-        dupFrame[1] = _pqSlot(
+        IHybridAgileValidator.SlotConfig[] memory dupEnshrinedFrame = new IHybridAgileValidator.SlotConfig[](3);
+        dupEnshrinedFrame[0] = _eccSlot(EOA_1, FRAME_SECP256K1, keccak256("ecc-frame-key"));
+        dupEnshrinedFrame[1] = _pqSlot(
             LEANSPHINCS_ADAPTER,
             keccak256("sphincs-1"),
-            FRAME_SECP256K1,
+            FRAME_LEANSPHINCS,
             sharedFrameKey,
             IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS
         );
-        vm.expectRevert(
-            abi.encodeWithSelector(IHybridAgileValidator.DuplicateFrameKey.selector, FRAME_SECP256K1, sharedFrameKey)
+        dupEnshrinedFrame[2] = _pqSlot(
+            SLHDSA_ADAPTER,
+            keccak256("slh-1"),
+            FRAME_LEANSPHINCS,
+            sharedFrameKey,
+            IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
         );
-        harness.validateSlotSet(dupFrame, false);
+        vm.expectRevert(
+            abi.encodeWithSelector(IHybridAgileValidator.DuplicateFrameKey.selector, FRAME_LEANSPHINCS, sharedFrameKey)
+        );
+        harness.validateSlotSet(dupEnshrinedFrame, false);
+
+        // Case B: two cross-class slots sharing a custom/future non-enshrined (frameVerifier, frameKey)
+        address customFrameVerifier = address(0x81b0);
+        IHybridAgileValidator.SlotConfig[] memory dupCustomFrame = new IHybridAgileValidator.SlotConfig[](2);
+        dupCustomFrame[0] = _eccSlot(EOA_1, customFrameVerifier, sharedFrameKey);
+        dupCustomFrame[1] = _pqSlot(
+            MLDSA_ADAPTER,
+            keccak256("mldsa-1"),
+            customFrameVerifier,
+            sharedFrameKey,
+            IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.DuplicateFrameKey.selector, customFrameVerifier, sharedFrameKey
+            )
+        );
+        harness.validateSlotSet(dupCustomFrame, false);
 
         // Two slots both with empty (address(0), bytes32(0)) frame config MUST be allowed (4337-only)
         IHybridAgileValidator.SlotConfig[] memory bothEmptyFrame = new IHybridAgileValidator.SlotConfig[](2);
@@ -521,6 +547,79 @@ contract HybridPolicyLibTest is Test {
             IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS
         );
         harness.validateSlotSet(sameVerifierDiffKeys, false);
+    }
+
+    function test_validateSlotConfig_enforcesEnshrinedFrameVerifierFamilyMatch() public {
+        bytes32 k1 = keccak256("k-1");
+        bytes32 k2 = keccak256("k-2");
+
+        // SECP256K1_VERIFIER (0x81a1) rejected on all PQ families
+        IHybridAgileValidator.AlgoFamily[4] memory pqFamilies = [
+            IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA,
+            IHybridAgileValidator.AlgoFamily.LATTICE_FALCON,
+            IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS,
+            IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+        ];
+        for (uint256 i = 0; i < pqFamilies.length; ++i) {
+            IHybridAgileValidator.SlotConfig memory badSecp =
+                _pqSlot(MLDSA_ADAPTER, k1, FRAME_SECP256K1, k1, pqFamilies[i]);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    IHybridAgileValidator.FrameVerifierFamilyMismatch.selector, FRAME_SECP256K1, pqFamilies[i]
+                )
+            );
+            harness.validateSlotConfig(badSecp);
+        }
+
+        // LEANSPHINCS_VERIFIER (0x81a3) rejected on ECC and LATTICE families
+        IHybridAgileValidator.SlotConfig memory badEccOnSphincs = _eccSlot(EOA_1, FRAME_LEANSPHINCS, k1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.FrameVerifierFamilyMismatch.selector,
+                FRAME_LEANSPHINCS,
+                IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC
+            )
+        );
+        harness.validateSlotConfig(badEccOnSphincs);
+
+        IHybridAgileValidator.AlgoFamily[2] memory latticeFamilies =
+            [IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA, IHybridAgileValidator.AlgoFamily.LATTICE_FALCON];
+        for (uint256 i = 0; i < latticeFamilies.length; ++i) {
+            IHybridAgileValidator.SlotConfig memory badLatticeOnSphincs =
+                _pqSlot(MLDSA_ADAPTER, k1, FRAME_LEANSPHINCS, k1, latticeFamilies[i]);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    IHybridAgileValidator.FrameVerifierFamilyMismatch.selector, FRAME_LEANSPHINCS, latticeFamilies[i]
+                )
+            );
+            harness.validateSlotConfig(badLatticeOnSphincs);
+        }
+
+        // Rejected inside validateSlotSet too (blocks sneaking SECP256K1 into an 8141 PQ slot or post-retirement set)
+        IHybridAgileValidator.SlotConfig[] memory sneakSecp = new IHybridAgileValidator.SlotConfig[](2);
+        sneakSecp[0] = _eccSlot(EOA_1, FRAME_SECP256K1, k1);
+        sneakSecp[1] =
+            _pqSlot(LEANSPHINCS_ADAPTER, k2, FRAME_SECP256K1, k2, IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.FrameVerifierFamilyMismatch.selector,
+                FRAME_SECP256K1,
+                IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS
+            )
+        );
+        harness.validateSlotSet(sneakSecp, false);
+
+        // Valid enshrined pairs & non-enshrined custom verifier pass
+        harness.validateSlotConfig(_eccSlot(EOA_1, FRAME_SECP256K1, k1));
+        harness.validateSlotConfig(
+            _pqSlot(LEANSPHINCS_ADAPTER, k1, FRAME_LEANSPHINCS, k1, IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS)
+        );
+        harness.validateSlotConfig(
+            _pqSlot(SLHDSA_ADAPTER, k1, FRAME_LEANSPHINCS, k1, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
+        );
+        harness.validateSlotConfig(
+            _pqSlot(MLDSA_ADAPTER, k1, address(0x81b1), k1, IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA)
+        );
     }
 
     // -------------------------------------------------------------------------

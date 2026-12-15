@@ -83,7 +83,7 @@ pq-agile-modules/
 │   │   ├── IFrameEnv.sol               # TXPARAM / FRAMEPARAM / HASCLAIM / APPROVE ABI
 │   │   └── IHybridAgileValidator.sol   # Policy structs, enums, errors, events, control plane
 │   ├── modules/
-│   │   ├── HybridAgileValidator.sol    # Dual-target validator + EIP-712 control plane (23,751 B)
+│   │   ├── HybridAgileValidator.sol    # Dual-target validator + EIP-712 control plane (23,989 B)
 │   │   └── HybridPolicyLib.sol         # Pure S2 diversity, S6 retirement & uniqueness checks
 │   ├── reference/
 │   │   └── ReferenceFrameAccount.sol   # Per-instance ERC-8286 reference account (16,718 B)
@@ -131,7 +131,7 @@ git submodule update --init --recursive
 forge test
 ```
 
-All **11 test suites (108/108 tests)** — unit, real-crypto ERC-4337 integration, EIP-8141 integration, multi-wallet compatibility, stateful invariant fuzzing, and gas benchmarks — run deterministically with `ffi = false` and `isolate = true`.
+All **11 test suites (109/109 tests)** — unit, real-crypto ERC-4337 integration, EIP-8141 integration, multi-wallet compatibility, stateful invariant fuzzing, and gas benchmarks — run deterministically with `ffi = false` and `isolate = true`.
 
 ### Reproduce Gas Benchmarks
 

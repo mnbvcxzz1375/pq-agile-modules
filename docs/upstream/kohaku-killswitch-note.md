@@ -72,8 +72,8 @@ Measured in `test/bench/GasBenchmarks.t.sol` (`solc 0.8.30`, `via_ir = true`, `o
 | Control-Plane Action | Cold Exec Gas | Calldata (B) | EIP-7623 Floor (`21k+10t`) | EIP-7976 Tx Floor (`21k+16t`) |
 |---|---:|---:|---:|---:|
 | `freeze` (`SLH-DSA-128s` emergency) | 1,964,076 | 8,036 | 337,070 | 526,712 |
-| `proposeSwap` (`SLH-DSA-128s` emergency) | 2,099,987 | 8,292 | 340,920 | 532,872 |
-| `executeSwap` (permissionless, emergency path) | 237,795 | 36 | 22,080 | 22,728 |
+| `proposeSwap` (`SLH-DSA-128s` emergency) | 2,100,010 | 8,292 | 340,920 | 532,872 |
+| `executeSwap` (permissionless, emergency path) | 237,818 | 36 | 22,080 | 22,728 |
 | `confirmSwap` (`ECDSA + SLH-DSA-128s`) | 1,945,719 | 8,260 | 341,170 | 533,272 |
 | `cancelSwap` (`ECDSA + ML-DSA-44`) | 817,976 | 24,036 | 797,340 | 1,263,144 |
 | `revertSwap` (`ECDSA + ML-DSA-44`) | 839,246 | 24,036 | 797,310 | 1,263,096 |
@@ -85,7 +85,7 @@ Measured in `test/bench/GasBenchmarks.t.sol` (`solc 0.8.30`, `via_ir = true`, `o
 ## 5. Verification Evidence
 
 - **Real-crypto end-to-end scenarios**: All 5 threat scenarios (lattice break + emergency swap + old-1271 invalidation; stolen emergency key cancelled in time; stolen emergency key + missed timelock reverted via `revertSwap`; compromised lattice attacker blocked from cancelling; Q-Day permanent classical retirement surviving uninstall) pass on **both** ERC-4337 EntryPoint v0.9 (`test/integration/Scenarios4337.t.sol`, real ML-DSA-44 + real SLH-DSA-128s) and EIP-8141/ERC-8286 (`test/integration/Scenarios8141.t.sol`, `0x81a1 + 0x81a3`).
-- **Stateful invariant fuzzing (`test/invariant/HybridAgileInvariant.t.sol`)**: 256 runs × 64 depth = **16,384 calls** across **19 handler selectors** (`0` reverts, `0` discards) under the strongest `S3` adversary — the fuzzer continuously grants the attacker the *latest* `emergencySigner` even across owner rotations, probes S2/S6/uniqueness/PQ-EOA invalid proposals, and tests emergency freeze front-running against pre-signed owner recovery — verifying that the attacker **never** authorizes a daily 4337/1271/8141 transaction, **never** invalidates owner recovery actions, **never** captures `>= 2` slots, and **never** bypasses `classicalRetired` or `policyEpoch` monotonicity.
+- **Stateful invariant fuzzing (`test/invariant/HybridAgileInvariant.t.sol`)**: 256 runs × 64 depth = **16,384 calls** across **19 handler selectors** (`0` reverts, `0` discards) under the strongest `S3` adversary — the fuzzer continuously grants the attacker the *latest* `emergencySigner` even across owner rotations, probes S2/S6/uniqueness/PQ-EOA/frameVerifier-class invalid proposals with exact custom-error selector assertions, and tests emergency freeze front-running against pre-signed owner recovery — verifying that the attacker **never** authorizes a daily 4337/1271/8141 transaction, **never** invalidates owner recovery actions, **never** captures `>= 2` slots, and **never** bypasses `classicalRetired` or `policyEpoch` monotonicity.
 
 ---
 

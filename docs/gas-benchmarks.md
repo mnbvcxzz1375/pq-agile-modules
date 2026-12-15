@@ -28,7 +28,7 @@
 
 `foundry.toml` pins `isolate = true`, which wraps mutable top-level calls in an isolated EVM transaction (adding 21,000 base tx gas + 4/16 calldata gas) while executing `view` (`STATICCALL`) calls without transaction intrinsic overhead.
 
-To ensure **uniform cold-state measurements** across both `view` (`validateUserOp`, `validateFrame`) and mutable (`freeze`, `proposeSwap`, `executeSwap`, `confirmSwap`, `cancelSwap`, `revertSwap`, `verify`) operations, every benchmark executes through [`GasMeter.measureCall` / `GasMeter.measureStaticCall`](../test/bench/GasBenchmarks.t.sol#L40-L82):
+To ensure **uniform cold-state measurements** across both `view` (`validateUserOp`, `validateFrame`) and mutable (`freeze`, `proposeSwap`, `executeSwap`, `confirmSwap`, `cancelSwap`, `revertSwap`, `verify`) operations, every benchmark executes through [`GasMeter.measureCall` / `GasMeter.measureStaticCall`](../test/bench/GasBenchmarks.t.sol#L41-L87):
 
 1. Calling `gasMeter` starts a fresh isolated EVM transaction so every verifier contract, helper bytecode, and account storage slot starts **cold** per EIP-2929.
 2. Inside `GasMeter`, `bytes memory data = callData;` is copied into memory **before** reading `g0 = gasleft()`, the inner `call` / `staticcall` executes directly via inline assembly, and `returndatacopy` happens **after** computing `execGas = g0 - gasleft()`. This eliminates large-payload (8–32 KB) calldata-copy and memory-expansion distortion from the metered execution gas while excluding the 21,000 base tx gas and standard calldata intrinsic gas.
@@ -49,7 +49,7 @@ For each benchmark's representative L1 transaction calldata (`zeroBytes` = $z$, 
 Calldata scope by row category:
 - **ERC-4337 rows**: Full L1 bundler `EntryPoint.handleOps([op], beneficiary)` calldata (`op.signature.length` noted per row). Note that `Exec Gas` measures `HybridAgileValidator.validateUserOp` only (excluding EntryPoint outer loop and inner `account.execute()` gas).
 - **Control-plane rows**: Complete direct EOA/relayer L1 transaction calldata `HybridAgileValidator.<action>(...)`.
-- **EIP-8141 rows**: **VERIFY frame calldata only** (`validateFrame` 68 B; `ReferenceFrameAccount.verify` 100 B) — see Section 3(b) for PROOF-frame calldata (`5,875 B`).
+- **EIP-8141 rows**: **VERIFY frame calldata only** (`validateFrame` 68 B; `ReferenceFrameAccount.verify` 100 B) — see Section 3 (item 3) for PROOF-frame calldata (`5,875 B`).
 
 ---
 
@@ -64,8 +64,8 @@ Exact verbatim output from `forge test --match-path test/bench/GasBenchmarks.t.s
 | 4337 `validateUserOp` (ECDSA + SLH-DSA-128s) | 1,863,445 | 8,932 | 926 | 8,006 | 32,950 | 350,500 | 527,200 | 548,200 | real Skale SLH-DSA-128s; `handleOps` calldata (`sig=8160 B`) |
 | 4337 `validateUserOp` (ML-DSA-44 + SLH-DSA-128s) | 2,641,448 | 32,484 | 6,785 | 25,699 | 109,581 | 1,116,810 | 1,753,296 | 1,774,296 | Q-Day bunker (real Skale + real ZKNox); `handleOps` calldata (`sig=31712 B`) |
 | Control: `freeze` (SLH-DSA-128s emergency) | 1,964,076 | 8,036 | 179 | 7,857 | 31,607 | 337,070 | 505,712 | 526,712 | real Skale SLH-DSA-128s direct call |
-| Control: `proposeSwap` (SLH-DSA-128s emergency) | 2,099,987 | 8,292 | 392 | 7,900 | 31,992 | 340,920 | 511,872 | 532,872 | real Skale SLH-DSA-128s direct call |
-| Control: `executeSwap` (permissionless) | 237,795 | 36 | 12 | 24 | 108 | 22,080 | 1,728 | 22,728 | emergency swap path (writes `unconfirmed.previousSlot`) |
+| Control: `proposeSwap` (SLH-DSA-128s emergency) | 2,100,010 | 8,292 | 392 | 7,900 | 31,992 | 340,920 | 511,872 | 532,872 | real Skale SLH-DSA-128s direct call |
+| Control: `executeSwap` (permissionless) | 237,818 | 36 | 12 | 24 | 108 | 22,080 | 1,728 | 22,728 | emergency swap path (writes `unconfirmed.previousSlot`) |
 | Control: `confirmSwap` (ECDSA + SLH-DSA-128s) | 1,945,719 | 8,260 | 341 | 7,919 | 32,017 | 341,170 | 512,272 | 533,272 | real ECDSA + real Skale SLH-DSA-128s |
 | Control: `cancelSwap` (ECDSA + ML-DSA-44) | 817,976 | 24,036 | 6,170 | 17,866 | 77,634 | 797,340 | 1,242,144 | 1,263,144 | real ECDSA + real ZKNox ML-DSA-44 |
 | Control: `revertSwap` (ECDSA + ML-DSA-44) | 839,246 | 24,036 | 6,171 | 17,865 | 77,631 | 797,310 | 1,242,096 | 1,263,096 | real ECDSA + real ZKNox ML-DSA-44 |
@@ -111,7 +111,7 @@ Verified via `forge build --sizes` (and standalone `solc 0.8.30 --strict-assembl
 
 | Contract | Runtime Size (B) | Initcode Size (B) | EIP-170 Margin (B) | EIP-3860 Margin (B) |
 |---|---:|---:|---:|---:|
-| `HybridAgileValidator` | 23,751 | 24,347 | 825 | 24,805 |
+| `HybridAgileValidator` | 23,989 | 24,585 | 587 | 24,567 |
 | `ReferenceFrameAccount` | 16,718 | 17,085 | 7,858 | 32,067 |
 | `ERC7913MlDsa44Adapter` | 1,470 | 1,643 | 23,106 | 47,509 |
 | `ERC7913SlhDsa128sAdapter` | 1,258 | 1,431 | 23,318 | 47,721 |
@@ -153,7 +153,7 @@ Effective gas billed per transaction on L1 (`effectiveGas = max(21_000 + 4*t + e
 | 4337 Daily: `ECDSA + SLH-DSA-128s` (`validateUserOp` only) | 2,016,245 | 2,016,245 | 0.00202 / 0.00202 ETH | 0.02016 / 0.02016 ETH | ~1.86M L2 exec gas + ~8.9 KB blob DA share |
 | 4337 Q-Day: `ML-DSA-44 + SLH-DSA-128s` (`validateUserOp` only) | 3,100,772 | 3,100,772 | 0.00310 / 0.00310 ETH | 0.03101 / 0.03101 ETH | ~2.64M L2 exec gas + ~32.5 KB blob DA share |
 | Emergency `freeze` (SLH-DSA-128s, complete direct tx) | 2,111,504 | 2,111,504 | 0.00211 / 0.00211 ETH | 0.02112 / 0.02112 ETH | Rare incident action; ~1.96M L2 exec + ~8.0 KB blob DA |
-| Emergency `proposeSwap` (SLH-DSA-128s, complete direct tx) | 2,248,955 | 2,248,955 | 0.00225 / 0.00225 ETH | 0.02249 / 0.02249 ETH | Rare incident action; ~2.10M L2 exec + ~8.3 KB blob DA |
+| Emergency `proposeSwap` (SLH-DSA-128s, complete direct tx) | 2,248,978 | 2,248,978 | 0.00225 / 0.00225 ETH | 0.02249 / 0.02249 ETH | Rare incident action; ~2.10M L2 exec + ~8.3 KB blob DA |
 | Control `cancelSwap` (`ECDSA + ML-DSA-44`, complete direct tx) | 1,149,512 | 1,263,144 | 0.00115 / 0.00126 ETH | 0.01150 / 0.01263 ETH | Rare recovery action; ~818k L2 exec + ~24.0 KB blob DA |
 | Control `revertSwap` (`ECDSA + ML-DSA-44`, complete direct tx) | 1,170,770 | 1,263,096 | 0.00117 / 0.00126 ETH | 0.01171 / 0.01263 ETH | Rare recovery action; ~839k L2 exec + ~24.0 KB blob DA |
 

@@ -543,18 +543,21 @@ contract HybridAgileHandler is Test {
         _syncGhosts();
     }
 
-    /// @notice Actively probes S2/S6/uniqueness/PQ-EOA/emergency-distinctness rejections with VALID signatures so
-    ///         `invariant_S2` and `invariant_S6` are non-vacuous against adversarial invalid proposals.
+    /// @notice Actively probes S2/S6/uniqueness/PQ-EOA/emergency-distinctness/frameVerifier-class rejections with VALID
+    ///         signatures and exact custom-error selector assertions so `invariant_S2` and `invariant_S6` are non-vacuous.
     function attackerTryInvalidPolicyProposals(uint8 slotSeed, uint8 probeSeed) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (policy.unconfirmed.active) return;
 
         uint8 idx = slotSeed % policy.slotCount;
-        uint256 probe = policy.pendingSwap.active ? 5 : (probeSeed % 6);
+        uint256 probe = policy.pendingSwap.active ? 5 : (probeSeed % 7);
 
         if (probe == 5) {
-            // Rotate emergency key to match an installed slot signer -> must revert EmergencySignerMatchesSlot or PostQuantumEOASignerNotAllowed.
+            // Rotate emergency key to match an installed slot signer -> exact selector depends on 20-byte EOA vs >20 B PQ signer.
             bytes memory existingSigner = VALIDATOR.getSlot(address(ACCOUNT), idx).config.signer;
+            bytes4 expectedRotErr = (existingSigner.length == 20 && address(bytes20(existingSigner)).code.length == 0)
+                ? IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector
+                : IHybridAgileValidator.EmergencySignerMatchesSlot.selector;
             bytes32 rotDigest = _ownerDigest(
                 VALIDATOR.actionHashRotateEmergencyKey(existingSigner, IHybridAgileValidator.AlgoFamily.HASH_SLHDSA)
             );
@@ -565,35 +568,44 @@ contract HybridAgileHandler is Test {
             ) {
                 ghostAttackerBypassedControl = true;
                 return;
-            } catch {
+            } catch (bytes memory reason) {
+                if (reason.length < 4 || bytes4(reason) != expectedRotErr) {
+                    ghostAttackerBypassedControl = true;
+                    return;
+                }
                 ++callsInvalidPolicyProbesBlocked;
             }
             _syncGhosts();
             return;
         }
 
+        uint8 otherMask = 0;
+        for (uint8 j = 0; j < policy.slotCount; ++j) {
+            if (j == idx) continue;
+            otherMask |= _classBit(VALIDATOR.getSlot(address(ACCOUNT), j).config.family);
+        }
+
         IHybridAgileValidator.SlotConfig memory invalidSlot;
-        bytes4 expectedErr = bytes4(0);
+        bytes4 expectedErr;
 
         if (probe == 0) {
             // S2 violation: match sole assumption class of remaining slots (2x ECC, MLDSA+FALCON, or SLHDSA+LEANSPHINCS).
-            uint8 otherMask = 0;
-            for (uint8 j = 0; j < policy.slotCount; ++j) {
-                if (j == idx) continue;
-                otherMask |= _classBit(VALIDATOR.getSlot(address(ACCOUNT), j).config.family);
-            }
             if (otherMask == 1) {
                 invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC);
+                expectedErr = IHybridAgileValidator.InsufficientClassDiversity.selector;
             } else if (otherMask == 2) {
                 invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.LATTICE_FALCON);
+                expectedErr = IHybridAgileValidator.InsufficientClassDiversity.selector;
             } else if (otherMask == 4) {
                 invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.HASH_LEANSPHINCS);
+                expectedErr = IHybridAgileValidator.InsufficientClassDiversity.selector;
             } else {
                 // Multi-class remaining slots: probe DuplicateSigner instead so proposal is guaranteed invalid.
                 uint8 otherIdx = (idx + 1) % policy.slotCount;
                 invalidSlot = VALIDATOR.getSlot(address(ACCOUNT), otherIdx).config;
                 invalidSlot.frameVerifier = address(0);
                 invalidSlot.frameKey = bytes32(0);
+                expectedErr = IHybridAgileValidator.DuplicateSigner.selector;
             }
         } else if (probe == 1) {
             // DuplicateSigner: copy another installed slot's signer bytes.
@@ -601,25 +613,35 @@ contract HybridAgileHandler is Test {
             invalidSlot = VALIDATOR.getSlot(address(ACCOUNT), otherIdx).config;
             invalidSlot.frameVerifier = address(0);
             invalidSlot.frameKey = bytes32(0);
+            expectedErr = IHybridAgileValidator.DuplicateSigner.selector;
         } else if (probe == 2) {
-            // EmergencySignerMatchesSlot: propose current emergencySigner as a daily slot.
+            // EmergencySignerMatchesSlot: pick an S2-valid PQ family so validateSlotSet passes and distinctness triggers.
+            IHybridAgileValidator.AlgoFamily validFamily = (otherMask == 4)
+                ? IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA
+                : IHybridAgileValidator.AlgoFamily.HASH_SLHDSA;
             invalidSlot = IHybridAgileValidator.SlotConfig({
-                signer: policy.emergencySigner,
-                frameVerifier: address(0),
-                frameKey: bytes32(0),
-                family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+                signer: policy.emergencySigner, frameVerifier: address(0), frameKey: bytes32(0), family: validFamily
             });
+            expectedErr = IHybridAgileValidator.EmergencySignerMatchesSlot.selector;
         } else if (probe == 3 && policy.classicalRetired) {
             // S6 violation: propose CLASSICAL_ECC after classicalRetired has permanently latched.
             invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC);
             expectedErr = IHybridAgileValidator.ClassicalRetired.selector;
+        } else if (probe == 6) {
+            // FrameVerifierFamilyMismatch: enshrined SECP256K1_VERIFIER (0x81a1) assigned to a PQ slot.
+            invalidSlot = _mintAttackerSlot(IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA);
+            invalidSlot.frameVerifier = FrameConstants.SECP256K1_VERIFIER;
+            expectedErr = IHybridAgileValidator.FrameVerifierFamilyMismatch.selector;
         } else {
-            // PostQuantumEOASignerNotAllowed: bare 20-byte EOA assigned to a PQ slot.
+            // PostQuantumEOASignerNotAllowed: bare 20-byte EOA assigned to an S2-valid PQ slot.
+            IHybridAgileValidator.AlgoFamily validPqFamily = (otherMask == 2)
+                ? IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+                : IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA;
             invalidSlot = IHybridAgileValidator.SlotConfig({
                 signer: abi.encodePacked(vm.addr(ATTACKER_PK_BASE + (++nextAttackerNonce))),
                 frameVerifier: address(0),
                 frameKey: bytes32(0),
-                family: IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA
+                family: validPqFamily
             });
             expectedErr = IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector;
         }
@@ -633,7 +655,7 @@ contract HybridAgileHandler is Test {
             ghostAttackerBypassedControl = true;
             return;
         } catch (bytes memory reason) {
-            if (expectedErr != bytes4(0) && bytes4(reason) != expectedErr) {
+            if (reason.length < 4 || bytes4(reason) != expectedErr) {
                 ghostAttackerBypassedControl = true;
                 return;
             }
@@ -1394,6 +1416,19 @@ contract HybridAgileInvariantTest is Test {
             assertGe(cfg.signer.length, 20, "S2: slot signer too short");
 
             IHybridAgileValidator.AssumptionClass cls = HybridPolicyLib.assumptionClass(cfg.family);
+            if (cfg.frameVerifier == FrameConstants.SECP256K1_VERIFIER) {
+                assertEq(
+                    uint8(cls),
+                    uint8(IHybridAgileValidator.AssumptionClass.ECC),
+                    "S2: SECP256K1_VERIFIER paired with non-ECC family"
+                );
+            } else if (cfg.frameVerifier == FrameConstants.LEANSPHINCS_VERIFIER) {
+                assertEq(
+                    uint8(cls),
+                    uint8(IHybridAgileValidator.AssumptionClass.HASH),
+                    "S2: LEANSPHINCS_VERIFIER paired with non-HASH family"
+                );
+            }
             if (cls == IHybridAgileValidator.AssumptionClass.ECC) classMask |= 1;
             else if (cls == IHybridAgileValidator.AssumptionClass.LATTICE) classMask |= 2;
             else if (cls == IHybridAgileValidator.AssumptionClass.HASH) classMask |= 4;

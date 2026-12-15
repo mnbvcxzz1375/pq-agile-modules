@@ -1629,6 +1629,45 @@ contract ControlPlaneTest is Test {
         vm.prank(accountA);
         validator.proposeSwap(accountA, 1, pqEoaSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
 
+        // 3b. Error precedence in _buildCandidateAndValidate matches onInstall: validateSlotSet runs before _requireNotPqEoa
+        IHybridAgileValidator.SlotConfig memory zeroPqSlot = IHybridAgileValidator.SlotConfig({
+            signer: abi.encodePacked(address(0)),
+            frameVerifier: address(0),
+            frameKey: bytes32(0),
+            family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+        });
+        vm.expectRevert(IHybridAgileValidator.ZeroSignerAddress.selector);
+        vm.prank(accountA);
+        validator.proposeSwap(accountA, 1, zeroPqSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+
+        IHybridAgileValidator.SlotConfig memory sameClassPqEoa = IHybridAgileValidator.SlotConfig({
+            signer: abi.encodePacked(slhSigner),
+            frameVerifier: address(0),
+            frameKey: bytes32(0),
+            family: IHybridAgileValidator.AlgoFamily.LATTICE_FALCON
+        });
+        // Replacing slot 0 (ECC) while slot 1 is LATTICE_MLDSA yields [LATTICE, LATTICE] -> InsufficientClassDiversity first
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.InsufficientClassDiversity.selector, uint8(0x02)));
+        vm.prank(accountA);
+        validator.proposeSwap(accountA, 0, sameClassPqEoa, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+
+        // 3c. proposeSwap with mismatched enshrined EIP-8141 frameVerifier reverts FrameVerifierFamilyMismatch
+        IHybridAgileValidator.SlotConfig memory mismatchedFrameSlot = IHybridAgileValidator.SlotConfig({
+            signer: _erc7913Signer(address(mockVerifier), slhSigner, bytes12("bad-81a1")),
+            frameVerifier: address(0x81a1),
+            frameKey: keccak256("sneak-secp"),
+            family: IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+        });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IHybridAgileValidator.FrameVerifierFamilyMismatch.selector,
+                address(0x81a1),
+                IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
+            )
+        );
+        vm.prank(accountA);
+        validator.proposeSwap(accountA, 1, mismatchedFrameSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+
         // 4. rotateEmergencyKey with bare 20-byte EOA reverts PostQuantumEOASignerNotAllowed
         vm.expectRevert(IHybridAgileValidator.PostQuantumEOASignerNotAllowed.selector);
         vm.prank(accountA);

@@ -28,8 +28,8 @@ We built and tested a clean-room, MIT-licensed reference implementation of **ERC
    - Built on OpenZeppelin `v5.7.0` `AccountERC7579Hooked`, scoped strictly as a **per-instance factory-deployed account** (not a shared EIP-7702 singleton delegate).
    - Implements `IERC8286FrameAccount`: `executionRoute() == 0x01`, `supportsApprovalMode(0x1..0x3)`, Type 11 (`MODULE_TYPE_FRAME_VALIDATOR = 11`) install/uninstall lifecycle with ERC-7579 Type-4 hook support, and `supportsExecutionMode` for `FRAME_MODE_SINGLE` (`0x0201`), `FRAME_MODE_SINGLE_ATOMIC` (`0x0200`), `FRAME_MODE_BATCH` (`0x0301`), and `FRAME_MODE_BATCH_ATOMIC` (`0x0300`).
    - `verify(bytes calldata data)` verifies `FRAMEPARAM(cur, MODE) == VERIFY` and `RESOLVED_TARGET == address(this)`, resolves the installed Type 11 validator from `data[:20]`, invokes `IFrameValidator(validator).validateFrame(data[20:])` strictly via `STATICCALL`, masks with `allowedScope`, inspects all `SENDER` frames for self-target and execution-mode compliance (clearing bit 1 on violation), reverts without calling `APPROVE` if the resulting mode is `0x0` or unsupported, and invokes `APPROVE`.
-2. **`HybridAgileValidator` (`src/modules/HybridAgileValidator.sol`, 23,751 B runtime)**:
-   - Single deployed contract serving both ERC-4337/ERC-1271 (Type 1) and EIP-8141/ERC-8286 (Type 11).
+2. **`HybridAgileValidator` (`src/modules/HybridAgileValidator.sol`, 23,989 B runtime)**:
+   - Single deployed contract serving both ERC-4337/ERC-1271 (Type 1) and EIP-8141/ERC-8286 (Type 11), with on-chain assumption-class matching for EIP-8141's enshrined protocol verifiers (`0x81a1` ⇒ `ECC`, `0x81a3` ⇒ `HASH`, `FrameVerifierFamilyMismatch`).
    - In `validateFrame(bytes calldata data)`, rejects invalid 1-byte narrowing scopes before touching storage or `FRAME_ENV`, enforces `TXPARAM(SENDER) == msg.sender`, `FRAMEPARAM(cur, MODE) == VERIFY`, `FRAMEPARAM(cur, RESOLVED_TARGET) == msg.sender`, checks all required slots are `ACTIVE`, and verifies `HASCLAIM(frameVerifier, frameKey, TXPARAM(0x08))` across cross-family slots (e.g., `SECP256K1_VERIFIER 0x81a1` + `LEANSPHINCS_VERIFIER 0x81a3`). Slots without a native `frameVerifier` (such as EVM ML-DSA-44) return `APPROVE_NONE (0x0)` so public mempool `MAX_VERIFY_GAS` constraints are never violated.
 3. **Isolated Frame Opcode Layer (`src/frame/`)**:
    - `FrameConstants.sol` pins all `TXPARAM` IDs (`0x00..0x04, 0x07..0x0B`; `0x05` and `0x06` are unassigned in EIP-8141@2a8d5a46622e), `FRAMEPARAM` (`0x00..0x0B`), frame modes, and approval masks.
@@ -39,7 +39,7 @@ We built and tested a clean-room, MIT-licensed reference implementation of **ERC
 
 ### Adversarial & End-to-End Test Coverage
 
-All **108/108 tests** in the repository pass (`forge test`, `ffi = false`, `isolate = true`). Specifically for ERC-8286 / S7 security:
+All **109/109 tests** in the repository pass (`forge test`, `ffi = false`, `isolate = true`). Specifically for ERC-8286 / S7 security:
 
 - `test/unit/ReferenceFrameAccount.t.sol`:
   - `test_S7_defaultFrameSpoofing0xaaCallerRevertsOnVerifyAndExecute`: confirms `msg.sender == 0xaa` carries zero authorization in a `DEFAULT` frame (both `verify()` and `execute()` revert; constructor also rejects `entryPoint_ == 0xaa` and codeless `frameEnv_`).

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.30;
 
+import {FrameConstants} from "../frame/FrameConstants.sol";
 import {IHybridAgileValidator} from "../interfaces/IHybridAgileValidator.sol";
 
 /// @title HybridPolicyLib
-/// @notice Pure policy validation library enforcing slot bounds, malformed-slot rejection, duplicate
-///         signer/frame-key prevention (Review Focus #1), cross-assumption-class PQ diversity (S2),
-///         irreversible classical retirement (S6), emergency key constraints, and timelock floors.
+/// @notice Pure policy validation library enforcing slot bounds, malformed-slot rejection, enshrined
+///         EIP-8141 `frameVerifier` class consistency, duplicate signer/frame-key prevention (Review Focus #1),
+///         cross-assumption-class PQ diversity (S2), irreversible classical retirement (S6), emergency key
+///         constraints, and timelock floors.
 library HybridPolicyLib {
     /// @notice Minimum number of required signature slots per account.
     uint256 internal constant MIN_SLOTS = 2;
@@ -62,6 +64,9 @@ library HybridPolicyLib {
     }
 
     /// @notice Validates a single slot's family, ERC-7913 signer encoding, and optional EIP-8141 frame config.
+    /// @dev Enforces assumption-class consistency for EIP-8141's enshrined protocol verifiers (`SECP256K1_VERIFIER`
+    ///      must pair with `ECC`, and `LEANSPHINCS_VERIFIER` must pair with `HASH`). Non-enshrined custom/future
+    ///      frame verifiers remain permitted with owner-declared `AlgoFamily`.
     function validateSlotConfig(IHybridAgileValidator.SlotConfig memory slot) internal pure {
         if (slot.family == IHybridAgileValidator.AlgoFamily.NONE) {
             // Bounded config validation (called standalone or inside `validateSlotSet` with len <= 4).
@@ -76,6 +81,19 @@ library HybridPolicyLib {
             // Bounded config validation (called standalone or inside `validateSlotSet` with len <= 4).
             // forge-lint: disable-next-line(require-revert-in-loop)
             revert IHybridAgileValidator.MalformedFrameConfig(slot.frameVerifier, slot.frameKey);
+        }
+        if (hasFrameVerifier) {
+            IHybridAgileValidator.AssumptionClass cls = assumptionClass(slot.family);
+            if (
+                (slot.frameVerifier == FrameConstants.SECP256K1_VERIFIER
+                        && cls != IHybridAgileValidator.AssumptionClass.ECC)
+                    || (slot.frameVerifier == FrameConstants.LEANSPHINCS_VERIFIER
+                        && cls != IHybridAgileValidator.AssumptionClass.HASH)
+            ) {
+                // Bounded config validation (called standalone or inside `validateSlotSet` with len <= 4).
+                // forge-lint: disable-next-line(require-revert-in-loop)
+                revert IHybridAgileValidator.FrameVerifierFamilyMismatch(slot.frameVerifier, slot.family);
+            }
         }
     }
 

@@ -784,7 +784,6 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         private
         view
     {
-        _requireNotPqEoa(newSlot.signer, newSlot.family);
         uint256 slotCount = acct.slots.length;
         SlotConfig[] memory candidate = new SlotConfig[](slotCount);
         for (uint256 i = 0; i < slotCount; ++i) {
@@ -792,6 +791,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         }
         HybridPolicyLib.validateSlotSet(candidate, acct.classicalRetired);
         HybridPolicyLib.validateEmergencyDistinctFromSlots(candidate, acct.emergencySigner);
+        _requireNotPqEoa(newSlot.signer, newSlot.family);
     }
 
     function _maybeRetireClassical(AccountState storage acct, address account) private {
