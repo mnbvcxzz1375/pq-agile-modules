@@ -340,27 +340,62 @@ contract ControlPlaneTest is Test {
             _validateDailyUserOp(accountA, keccak256("post-swap-op"), eccPk, slhPk), ERC4337Utils.SIG_VALIDATION_SUCCESS
         );
 
-        // Owner-initiated swap on a FROZEN slot activates the replaced slot directly
+        // Finding #1 (S1, S5, Review Focus #5): mid-timelock freeze MUST NOT be silently lifted by executeSwap
+        IHybridAgileValidator.SlotConfig memory falconSlot =
+            _pqSlot(falconSigner, bytes12("fal-owner-fr"), IHybridAgileValidator.AlgoFamily.LATTICE_FALCON);
+        vm.prank(accountA);
+        validator.proposeSwap(accountA, 1, falconSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
+
         bytes32 frzDigest = validator.controlDigest(accountA, validator.actionHashFreeze(1));
         validator.freeze(accountA, 1, IHybridAgileValidator.AuthKind.EMERGENCY, _signRaw(emergencyPk, frzDigest));
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
 
-        IHybridAgileValidator.SlotConfig memory falconSlot =
-            _pqSlot(falconSigner, bytes12("fal-owner-fr"), IHybridAgileValidator.AlgoFamily.LATTICE_FALCON);
-        bytes32 propFrozenDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, falconSlot));
+        vm.warp(vm.getBlockTimestamp() + 48 hours);
+        vm.prank(relayer);
+        validator.executeSwap(accountA);
+
+        // Slot config and policyEpoch updated, but status MUST remain FROZEN until explicit unfreeze
+        assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
+        assertEq(
+            uint8(validator.getSlot(accountA, 1).config.family), uint8(IHybridAgileValidator.AlgoFamily.LATTICE_FALCON)
+        );
+        assertEq(validator.getPolicy(accountA).policyEpoch, 2);
+        assertEq(
+            _validateDailyUserOp(accountA, keccak256("still-frozen-after-swap"), eccPk, falconPk),
+            ERC4337Utils.SIG_VALIDATION_FAILED
+        );
+        assertEq(_validateDaily1271(accountA, keccak256("still-frozen-1271"), eccPk, falconPk), ERC1271_INVALID);
+
+        // Empty-signature account self-call remains blocked while slot is FROZEN
+        vm.expectRevert(IHybridAgileValidator.SelfCallNotAllowed.selector);
+        vm.prank(accountA);
+        validator.setTimelockDelay(accountA, 72 hours, "");
+
+        // Owner swap proposed while slot is ALREADY FROZEN also preserves FROZEN status on executeSwap
+        IHybridAgileValidator.SlotConfig memory mldsaSlot2 =
+            _pqSlot(mldsaSigner, bytes12("mldsa-owner2"), IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA);
+        bytes32 propFrozenDigest = validator.controlDigest(accountA, validator.actionHashProposeSwap(1, mldsaSlot2));
         validator.proposeSwap(
             accountA,
             1,
-            falconSlot,
+            mldsaSlot2,
             IHybridAgileValidator.AuthKind.ALL_ORIGINAL,
-            _signPair(propFrozenDigest, eccPk, slhPk)
+            _signPair(propFrozenDigest, eccPk, falconPk)
         );
         vm.warp(vm.getBlockTimestamp() + 48 hours);
+        vm.prank(relayer);
         validator.executeSwap(accountA);
+        assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.FROZEN));
+        assertEq(validator.getPolicy(accountA).policyEpoch, 3);
+
+        // Only explicit unfreeze with all current slots lifts FROZEN and restores daily validation
+        bytes32 unfreezeDigest = validator.controlDigest(accountA, validator.actionHashUnfreeze(1));
+        vm.expectEmit(true, true, false, true, address(validator));
+        emit IHybridAgileValidator.SlotUnfrozen(accountA, 1);
+        validator.unfreeze(accountA, 1, _signPair(unfreezeDigest, eccPk, mldsaPk));
         assertEq(uint8(validator.getSlot(accountA, 1).status), uint8(IHybridAgileValidator.SlotStatus.ACTIVE));
-        assertEq(validator.getPolicy(accountA).policyEpoch, 2);
         assertEq(
-            _validateDailyUserOp(accountA, keccak256("post-frozen-owner-swap"), eccPk, falconPk),
+            _validateDailyUserOp(accountA, keccak256("post-unfreeze-owner-swap"), eccPk, mldsaPk),
             ERC4337Utils.SIG_VALIDATION_SUCCESS
         );
     }
@@ -1091,25 +1126,28 @@ contract ControlPlaneTest is Test {
         IHybridAgileValidator.SlotConfig memory newSlhSlot =
             _pqSlot(slhSigner, bytes12("slh-ovf"), IHybridAgileValidator.AlgoFamily.HASH_SLHDSA);
 
-        // Case 1: huge timelockDelay = type(uint64).max -> proposeSwap and setTimelockDelay shortening revert cleanly
+        // Case 1: lengthening to an overflowing uint64 delay (type(uint64).max or maxSafe + 1) reverts cleanly
+        uint256 nowTs = vm.getBlockTimestamp();
+        vm.expectRevert(
+            abi.encodeWithSelector(IHybridAgileValidator.TimelockOverflow.selector, nowTs, type(uint64).max)
+        );
         vm.prank(accountA);
         validator.setTimelockDelay(accountA, type(uint64).max, "");
 
+        // Safe: nowTs == 1_700_000_000 > 0, so (type(uint64).max - nowTs) + 1 fits in uint64.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 minOverflowDelay = uint64(uint256(type(uint64).max) - nowTs + 1);
         vm.expectRevert(
-            abi.encodeWithSelector(
-                IHybridAgileValidator.TimelockOverflow.selector, vm.getBlockTimestamp(), type(uint64).max
-            )
+            abi.encodeWithSelector(IHybridAgileValidator.TimelockOverflow.selector, nowTs, minOverflowDelay)
         );
+        vm.prank(accountA);
+        validator.setTimelockDelay(accountA, minOverflowDelay, "");
+
+        // Account timelock remains unbricked at 48 hours and normal swaps still work
+        assertEq(validator.getPolicy(accountA).timelockDelay, 48 hours);
         vm.prank(accountA);
         validator.proposeSwap(accountA, 1, newSlhSlot, IHybridAgileValidator.AuthKind.ALL_ORIGINAL, "");
-
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IHybridAgileValidator.TimelockOverflow.selector, vm.getBlockTimestamp(), type(uint64).max
-            )
-        );
-        vm.prank(accountA);
-        validator.setTimelockDelay(accountA, 48 hours, "");
+        assertTrue(validator.getPolicy(accountA).pendingSwap.active);
 
         // Case 2: normal timelockDelay (48 hours), but vm.getBlockTimestamp() near type(uint64).max
         _installDefault(accountB);
@@ -1127,6 +1165,12 @@ contract ControlPlaneTest is Test {
         );
         vm.prank(accountB);
         validator.setTimelockDelay(accountB, 24 hours, "");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IHybridAgileValidator.TimelockOverflow.selector, nearMax, uint64(72 hours))
+        );
+        vm.prank(accountB);
+        validator.setTimelockDelay(accountB, 72 hours, "");
     }
 
     // -------------------------------------------------------------------------

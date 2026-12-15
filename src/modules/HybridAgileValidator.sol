@@ -391,9 +391,8 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
             u.previousSlot = acct.slots[idx].config;
             u.active = true;
             acct.slots[idx].status = SlotStatus.UNCONFIRMED;
-        } else {
-            acct.slots[idx].status = SlotStatus.ACTIVE;
         }
+        // Owner-initiated swaps preserve slot status: ACTIVE stays ACTIVE; FROZEN stays FROZEN until explicit `unfreeze` (S1, S5).
 
         acct.slots[idx].config = p.newSlot;
         uint64 newEpoch = ++acct.policyEpoch;
@@ -478,7 +477,7 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
         HybridPolicyLib.validateTimelockDelay(newDelay);
 
         uint64 oldDelay = acct.timelockDelay;
-        uint64 executableAfter = (newDelay < oldDelay) ? _checkedExecutableAfter(oldDelay) : 0;
+        uint64 executableAfter = _checkedExecutableAfter(newDelay < oldDelay ? oldDelay : newDelay);
 
         _authorizeControl(acct, account, actionHashSetTimelockDelay(newDelay), AUTH_MODE_ALL_ALLOW_SELF, signatures);
 
