@@ -22,11 +22,15 @@ library FrameEnvLib {
 
     /// @notice Reads a frame-scoped parameter via `STATICCALL` to `env`.
     function frameParam(address env, uint256 frameIndex, uint256 param) internal view returns (uint256) {
+        // Read-only EIP-8141 FRAMEPARAM opcode wrapper; callers iterate over protocol-bounded frames (<= MAX_FRAMES).
+        // forge-lint: disable-next-line(calls-loop)
         return IFrameEnv(env).frameParam(frameIndex, param);
     }
 
     /// @notice Queries an EIP-8141 proof claim via `STATICCALL` to `env`.
     function hasClaim(address env, address verifier, bytes32 key, bytes32 msgHash) internal view returns (bool) {
+        // Read-only EIP-8141 HASCLAIM opcode wrapper; callers iterate over bounded validator slots (<= MAX_SLOTS).
+        // forge-lint: disable-next-line(calls-loop)
         return IFrameEnv(env).hasClaim(verifier, key, msgHash);
     }
 

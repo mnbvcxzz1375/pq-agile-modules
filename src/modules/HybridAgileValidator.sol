@@ -16,12 +16,13 @@ import {IHybridAgileValidator} from "../interfaces/IHybridAgileValidator.sol";
 import {HybridPolicyLib} from "./HybridPolicyLib.sol";
 import {IFrameValidator} from "../interfaces/IERC8286FrameAccount.sol";
 import {FrameConstants} from "../frame/FrameConstants.sol";
+import {FrameEnvLib} from "../frame/FrameEnvLib.sol";
 
 /// @title HybridAgileValidator
 /// @notice Dual-target ERC-7579 (Type 1) and ERC-8286 (Type 11) hybrid post-quantum validator with
 ///         ERC-7201 per-account storage, ref-counted multi-type lifecycle, permanent retirement/epoch
 ///         tombstones, non-reverting STATICCALL-isolated verification, and an EIP-712 control plane.
-/// @dev Enforces security invariants S1–S6 and S8–S10 in this phase; `validateFrame` (S7) is completed in Task 7.
+/// @dev Enforces security invariants S1–S10 across ERC-4337/ERC-1271 and EIP-8141/ERC-8286 paths.
 contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFrameValidator, EIP712 {
     // -------------------------------------------------------------------------
     // Constants & Immutables
@@ -250,12 +251,64 @@ contract HybridAgileValidator is IHybridAgileValidator, IERC7579Validator, IFram
     }
 
     // -------------------------------------------------------------------------
-    // ERC-8286 Frame Validation (Stubbed Until Task 7)
+    // ERC-8286 Frame Validation (S1, S7, S9, S10)
     // -------------------------------------------------------------------------
 
     /// @inheritdoc IFrameValidator
-    function validateFrame(bytes calldata) external pure override returns (uint8 approvalMode) {
-        return FrameConstants.APPROVE_NONE;
+    /// @dev Enforces S1 (all slots `ACTIVE`), S7 (`VERIFY` mode and `msg.sender == txSender == resolvedTarget`),
+    ///      S8 (exact `TXPARAM_SIG_HASH` claim match), S9 (returns `APPROVE_NONE` without reverting on invalid
+    ///      state/input), and S10 (`view` / `STATICCALL` introspection via `FrameEnvLib`).
+    function validateFrame(bytes calldata data) external view override returns (uint8 approvalMode) {
+        if (data.length > 1) {
+            return FrameConstants.APPROVE_NONE;
+        }
+
+        AccountState storage acct = _getStorage().accounts[msg.sender];
+        uint256 slotCount = acct.slots.length;
+        if (acct.installCount == 0 || slotCount == 0) {
+            return FrameConstants.APPROVE_NONE;
+        }
+
+        address frameEnv = FRAME_ENV;
+        uint256 callerWord = uint256(uint160(msg.sender));
+        if (FrameEnvLib.txParam(frameEnv, FrameConstants.TXPARAM_SENDER) != callerWord) {
+            return FrameConstants.APPROVE_NONE;
+        }
+
+        uint256 frameIndex = FrameEnvLib.txParam(frameEnv, FrameConstants.TXPARAM_CURRENT_FRAME_INDEX);
+        if (
+            FrameEnvLib.frameParam(frameEnv, frameIndex, FrameConstants.FRAMEPARAM_MODE)
+                    != FrameConstants.FRAME_MODE_VERIFY
+                || FrameEnvLib.frameParam(frameEnv, frameIndex, FrameConstants.FRAMEPARAM_RESOLVED_TARGET) != callerWord
+        ) {
+            return FrameConstants.APPROVE_NONE;
+        }
+
+        bytes32 sigHash = bytes32(FrameEnvLib.txParam(frameEnv, FrameConstants.TXPARAM_SIG_HASH));
+        for (uint256 i = 0; i < slotCount; ++i) {
+            SlotState storage slot = acct.slots[i];
+            if (slot.status != SlotStatus.ACTIVE) {
+                return FrameConstants.APPROVE_NONE;
+            }
+            address verifier = slot.config.frameVerifier;
+            bytes32 frameKey = slot.config.frameKey;
+            if (verifier == address(0) || frameKey == bytes32(0)) {
+                return FrameConstants.APPROVE_NONE;
+            }
+            if (!FrameEnvLib.hasClaim(frameEnv, verifier, frameKey, sigHash)) {
+                return FrameConstants.APPROVE_NONE;
+            }
+        }
+
+        uint256 maskedScope = FrameEnvLib.frameParam(frameEnv, frameIndex, FrameConstants.FRAMEPARAM_ALLOWED_SCOPE)
+            & FrameConstants.APPROVE_SCOPE_MASK;
+        // Safe: masked to 2-bit `APPROVE_SCOPE_MASK (0x3)` directly above.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint8 scope = uint8(maskedScope);
+        if (data.length == 1) {
+            scope &= uint8(data[0]);
+        }
+        return scope;
     }
 
     // -------------------------------------------------------------------------
