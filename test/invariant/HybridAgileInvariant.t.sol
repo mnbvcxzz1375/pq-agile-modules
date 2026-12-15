@@ -151,7 +151,7 @@ contract HybridAgileHandler is Test {
         _syncGhosts();
     }
 
-    function ownerProposeSwap(uint8 slotSeed, uint8 familySeed, bool byEmergency) external {
+    function ownerProposeSwap(uint8 slotSeed, uint8 familySeed, uint8 authSeed) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (policy.pendingSwap.active || policy.unconfirmed.active) return;
 
@@ -160,6 +160,8 @@ contract HybridAgileHandler is Test {
             _pickValidFamily(idx, familySeed, policy.slotCount, policy.classicalRetired);
         IHybridAgileValidator.SlotConfig memory newSlot = _mintOwnerSlot(newFamily);
 
+        // ~67% owner emergency swaps (exercising UNCONFIRMED -> confirmSwap -> deferred S6), ~33% ALL_ORIGINAL swaps.
+        bool byEmergency = (authSeed % 3) != 1;
         if (byEmergency) {
             bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashProposeSwap(idx, newSlot));
             bytes memory sig = _signEcdsa(currentEmergencyPk, digest);
@@ -183,9 +185,9 @@ contract HybridAgileHandler is Test {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (!policy.pendingSwap.active || policy.unconfirmed.active) return;
 
-        // Always cancel attacker proposals; cancel own legitimate proposals ~25% of the time so swaps also mature.
+        // Always cancel attacker proposals; cancel own legitimate proposals ~12.5% of the time (avoiding 0/1/255 bias).
         bool isOwnProposal = isOwnerSigner[keccak256(policy.pendingSwap.newSlot.signer)];
-        if (isOwnProposal && (seed & 3) != 0) return;
+        if (isOwnProposal && (seed & 7) != 5) return;
 
         bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashCancelSwap());
         bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
@@ -218,10 +220,10 @@ contract HybridAgileHandler is Test {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (!policy.unconfirmed.active) return;
 
-        // Always revert attacker unconfirmed swaps; revert own unconfirmed swaps ~25% of the time so confirmSwap is reached.
+        // Always revert attacker unconfirmed swaps; revert own unconfirmed swaps ~12.5% of the time (avoiding 0/1/255 bias).
         IHybridAgileValidator.SlotState memory unconfSlot =
             VALIDATOR.getSlot(address(ACCOUNT), policy.unconfirmed.slotIndex);
-        if (isOwnerSigner[keccak256(unconfSlot.config.signer)] && (seed & 3) != 0) return;
+        if (isOwnerSigner[keccak256(unconfSlot.config.signer)] && (seed & 7) != 5) return;
 
         bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashRevertSwap());
         bytes memory sigs = _signAllOriginalOwnerSlotsForRevert(
@@ -258,9 +260,9 @@ contract HybridAgileHandler is Test {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (policy.unconfirmed.active) return;
 
-        // Safe: bounded to `[1 hours, 72 hours]`, well within `uint64`.
+        // Safe: bounded to `[1 hours, 48 hours]`, well within `uint64`.
         // forge-lint: disable-next-line(unsafe-typecast)
-        uint64 newDelay = uint64(bound(uint256(delaySeed), 1 hours, 72 hours));
+        uint64 newDelay = uint64(bound(uint256(delaySeed), 1 hours, 48 hours));
         bytes32 digest = VALIDATOR.controlDigest(address(ACCOUNT), VALIDATOR.actionHashSetTimelockDelay(newDelay));
         bytes memory sigs = _signAllCurrentOwnerSlots(digest, policy.slotCount);
 
@@ -275,6 +277,8 @@ contract HybridAgileHandler is Test {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         // Only an active, non-frozen, non-unconfirmed account can execute module uninstall/reinstall via daily tx.
         if (policy.unconfirmed.active || !_allSlotsActive(policy.slotCount)) return;
+        // Throttle when a swap is pending (~12.5% chance, avoiding 0/1/255 bias) so queued swaps mature cleanly.
+        if (policy.pendingSwap.active && (configSeed & 7) != 5) return;
 
         vm.startPrank(address(ACCOUNT));
         ACCOUNT.uninstallModule(FrameConstants.MODULE_TYPE_FRAME_VALIDATOR, address(VALIDATOR), "");
@@ -328,18 +332,21 @@ contract HybridAgileHandler is Test {
         _syncGhosts();
     }
 
-    function executeSwap() external {
+    function executeSwap(bool advancePastTimelock) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (!policy.pendingSwap.active || policy.unconfirmed.active) return;
 
         // Multi-hour timelocks (>= 1 hours) are unaffected by block timestamp drift.
         // forge-lint: disable-next-line(block-timestamp)
         if (block.timestamp < policy.pendingSwap.executableAfter) {
+            // Always verify premature execution before timelock expiry reverts.
             vm.prank(RELAYER);
             try VALIDATOR.executeSwap(address(ACCOUNT)) {
                 ghostAttackerBypassedControl = true;
             } catch {}
-            return;
+
+            if (!advancePastTimelock) return;
+            vm.warp(uint256(policy.pendingSwap.executableAfter));
         }
 
         vm.prank(RELAYER);
@@ -348,7 +355,7 @@ contract HybridAgileHandler is Test {
         _syncGhosts();
     }
 
-    function executeTimelockDelay() external {
+    function executeTimelockDelay(bool advancePastTimelock) external {
         IHybridAgileValidator.PolicyView memory policy = VALIDATOR.getPolicy(address(ACCOUNT));
         if (!policy.pendingDelay.active) return;
 
@@ -359,7 +366,9 @@ contract HybridAgileHandler is Test {
             try VALIDATOR.executeTimelockDelay(address(ACCOUNT)) {
                 ghostAttackerBypassedControl = true;
             } catch {}
-            return;
+
+            if (!advancePastTimelock) return;
+            vm.warp(uint256(policy.pendingDelay.executableAfter));
         }
 
         vm.prank(RELAYER);
@@ -537,8 +546,11 @@ contract HybridAgileHandler is Test {
     }
 
     /// @notice Configures `FRAME_ENV` with a valid 4-frame tx and registers proof claims for ALL current slots
-    ///         (worst-case S1 probe), returning `(validateFrameMode, verifySucceeded)`.
-    function probeFrameWithAllClaims(bytes32 sigHash) external returns (uint8 frameMode, bool verifySucceeded) {
+    ///         (S1 and positive liveness probe), returning `(validateFrameMode, verifySucceeded, verifyApprovedMode)`.
+    function probeFrameWithAllClaims(bytes32 sigHash)
+        external
+        returns (uint8 frameMode, bool verifySucceeded, uint8 verifyApprovedMode)
+    {
         uint8 slotCount = VALIDATOR.getPolicy(address(ACCOUNT)).slotCount;
         _configureFrameTx(slotCount, sigHash, true);
 
@@ -546,10 +558,12 @@ contract HybridAgileHandler is Test {
         frameMode = VALIDATOR.validateFrame("");
 
         vm.prank(FrameConstants.ENTRY_POINT);
-        try ACCOUNT.verify(abi.encodePacked(address(VALIDATOR))) returns (uint8) {
+        try ACCOUNT.verify(abi.encodePacked(address(VALIDATOR))) returns (uint8 approved) {
             verifySucceeded = true;
+            verifyApprovedMode = approved;
         } catch {
             verifySucceeded = false;
+            verifyApprovedMode = FrameConstants.APPROVE_NONE;
         }
     }
 
@@ -870,6 +884,7 @@ contract HybridAgileHandler is Test {
 ///         ONLY the emergency key), S6 (permanent classical retirement even across uninstall/reinstall),
 ///         and monotonic `policyEpoch` across arbitrary owner, permissionless, and adversarial sequences.
 contract HybridAgileInvariantTest is Test {
+    bytes4 internal constant ERC1271_MAGIC = IERC1271.isValidSignature.selector;
     bytes4 internal constant ERC1271_INVALID = bytes4(0xffffffff);
     bytes32 internal constant PROBE_OP_HASH = keccak256("invariant-s1-userop");
     bytes32 internal constant PROBE_1271_HASH = keccak256("invariant-s1-erc1271");
@@ -894,6 +909,9 @@ contract HybridAgileInvariantTest is Test {
 
         handler = new HybridAgileHandler(frameEnv, mockVerifier, address(latticeFrameVerifier), validator, account);
 
+        // Sanity check: confirm all 4 daily validation paths succeed on the initial ACTIVE slot set.
+        _assertDailyPaths(false);
+
         bytes4[] memory selectors = new bytes4[](17);
         selectors[0] = HybridAgileHandler.ownerFreeze.selector;
         selectors[1] = HybridAgileHandler.ownerUnfreeze.selector;
@@ -917,9 +935,10 @@ contract HybridAgileInvariantTest is Test {
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
 
-    /// @notice S1: Whenever any required slot is FROZEN or UNCONFIRMED, all daily validation paths
-    ///         (ERC-4337 `validateUserOp`, ERC-1271 `isValidSignatureWithSender`, and EIP-8141
-    ///         `validateFrame` / `account.verify`) MUST fail — even with valid signatures/claims from all slots.
+    /// @notice S1 + Positive Liveness: Whenever any required slot is FROZEN or UNCONFIRMED, all 4 daily
+    ///         validation paths (`validateUserOp`, `isValidSignatureWithSender`, `validateFrame`, and
+    ///         `ReferenceFrameAccount.verify`) MUST fail even with valid signatures/claims from all slots.
+    ///         Conversely, whenever all slots are ACTIVE, all 4 daily validation paths MUST succeed.
     /// forge-config: default.invariant.runs = 256
     /// forge-config: default.invariant.depth = 64
     function invariant_S1_noDailyTxWhenFrozenOrUnconfirmed() public {
@@ -931,36 +950,52 @@ contract HybridAgileInvariantTest is Test {
                 break;
             }
         }
-        if (!hasNonActive) return;
+        _assertDailyPaths(hasNonActive);
+    }
 
-        // 1. ERC-4337 validateUserOp MUST fail even with valid signatures from every current slot.
+    function _assertDailyPaths(bool expectBlocked) internal {
+        // 1. ERC-4337 validateUserOp
         PackedUserOperation memory op;
         op.sender = address(account);
         bytes32 uopDigest = validator.userOpDigest(address(account), PROBE_OP_HASH);
         op.signature = handler.signAllCurrentSlotsValidly(uopDigest);
         vm.prank(address(account));
-        assertEq(
-            validator.validateUserOp(op, PROBE_OP_HASH),
-            ERC4337Utils.SIG_VALIDATION_FAILED,
-            "S1: validateUserOp succeeded while slot non-ACTIVE"
-        );
+        uint256 uopRes = validator.validateUserOp(op, PROBE_OP_HASH);
 
-        // 2. ERC-1271 isValidSignatureWithSender MUST fail even with valid signatures from every current slot.
+        // 2. ERC-1271 isValidSignatureWithSender
         bytes32 digest1271 = validator.erc1271Digest(address(account), PROBE_DAPP, PROBE_1271_HASH);
         bytes memory sig1271 = handler.signAllCurrentSlotsValidly(digest1271);
         vm.prank(address(account));
-        assertEq(
-            validator.isValidSignatureWithSender(PROBE_DAPP, PROBE_1271_HASH, sig1271),
-            ERC1271_INVALID,
-            "S1: ERC-1271 succeeded while slot non-ACTIVE"
-        );
+        bytes4 erc1271Res = validator.isValidSignatureWithSender(PROBE_DAPP, PROBE_1271_HASH, sig1271);
 
-        // 3. EIP-8141 validateFrame & account.verify MUST fail even when ALL current slots have claims.
+        // 3 & 4. EIP-8141 validateFrame & ReferenceFrameAccount.verify (reverted via snapshot so fuzz state is untouched)
         uint256 snap = vm.snapshotState();
-        (uint8 frameMode, bool verifySucceeded) = handler.probeFrameWithAllClaims(PROBE_FRAME_SIGHASH);
+        (uint8 frameMode, bool verifySucceeded, uint8 verifyApprovedMode) =
+            handler.probeFrameWithAllClaims(PROBE_FRAME_SIGHASH);
         vm.revertToState(snap);
-        assertEq(frameMode, FrameConstants.APPROVE_NONE, "S1: validateFrame approved while slot non-ACTIVE");
-        assertFalse(verifySucceeded, "S1: ReferenceFrameAccount.verify succeeded while slot non-ACTIVE");
+
+        if (expectBlocked) {
+            assertEq(uopRes, ERC4337Utils.SIG_VALIDATION_FAILED, "S1: validateUserOp succeeded while slot non-ACTIVE");
+            assertEq(erc1271Res, ERC1271_INVALID, "S1: ERC-1271 succeeded while slot non-ACTIVE");
+            assertEq(frameMode, FrameConstants.APPROVE_NONE, "S1: validateFrame approved while slot non-ACTIVE");
+            assertFalse(verifySucceeded, "S1: ReferenceFrameAccount.verify succeeded while slot non-ACTIVE");
+        } else {
+            assertEq(
+                uopRes, ERC4337Utils.SIG_VALIDATION_SUCCESS, "Liveness: validateUserOp failed when all slots ACTIVE"
+            );
+            assertEq(erc1271Res, ERC1271_MAGIC, "Liveness: ERC-1271 failed when all slots ACTIVE");
+            assertEq(
+                frameMode,
+                FrameConstants.APPROVE_EXECUTION_AND_PAYMENT,
+                "Liveness: validateFrame did not approve 0x3 when all slots ACTIVE"
+            );
+            assertTrue(verifySucceeded, "Liveness: ReferenceFrameAccount.verify reverted when all slots ACTIVE");
+            assertEq(
+                verifyApprovedMode,
+                FrameConstants.APPROVE_EXECUTION_AND_PAYMENT,
+                "Liveness: ReferenceFrameAccount.verify did not return 0x3 when all slots ACTIVE"
+            );
+        }
     }
 
     /// @notice S2: Installed required slots always satisfy `2 <= slotCount <= 4`, >= 2 distinct assumption
