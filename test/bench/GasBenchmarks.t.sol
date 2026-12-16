@@ -20,8 +20,6 @@ import {
 } from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
 import {P256} from "@openzeppelin/contracts/utils/cryptography/P256.sol";
 import {ERC7913P256Verifier} from "@openzeppelin/contracts/utils/cryptography/verifiers/ERC7913P256Verifier.sol";
-import {ZKNOX_dilithium} from "ethdilithium/ZKNOX_dilithium.sol";
-import {SLHDSAVerifier} from "slhdsa-solidity/SLHDSAVerifier.sol";
 
 import {FrameConstants} from "../../src/frame/FrameConstants.sol";
 import {IERC8286FrameAccount, IFrameValidator} from "../../src/interfaces/IERC8286FrameAccount.sol";
@@ -150,8 +148,8 @@ contract GasBenchmarksTest is Test {
     // Underlying verifiers & gas meter (deployed from test contract so FIXED_DEPLOYER nonces 0..6 stay pinned).
     GasMeter internal gasMeter;
     address internal f1600Helper;
-    ZKNOX_dilithium internal dilithium;
-    SLHDSAVerifier internal slhVerifier;
+    address internal dilithium;
+    address internal slhVerifier;
     ERC7913P256Verifier internal p256Verifier;
 
     // Deterministic CREATE-deployed core stack (FIXED_DEPLOYER nonces 0..6).
@@ -189,8 +187,8 @@ contract GasBenchmarksTest is Test {
         // 1. Deploy gas meter & underlying verifiers from test contract first (leaves FIXED_DEPLOYER nonces untouched).
         gasMeter = new GasMeter();
         f1600Helper = PQFixtureHelper.deployF1600Helper();
-        dilithium = new ZKNOX_dilithium(f1600Helper);
-        slhVerifier = new SLHDSAVerifier();
+        dilithium = PQFixtureHelper.deployZknoxDilithium(f1600Helper);
+        slhVerifier = PQFixtureHelper.deploySlhDsaVerifier();
         p256Verifier = new ERC7913P256Verifier();
 
         // 2. Deploy core stack deterministically from FIXED_DEPLOYER nonces 0..6.
