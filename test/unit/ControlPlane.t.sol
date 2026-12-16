@@ -1161,6 +1161,11 @@ contract ControlPlaneTest is Test {
             validator.actionHashSetTimelockDelay(72 hours),
             keccak256(abi.encode(keccak256("SetTimelockDelay(uint64 newDelay)"), uint64(72 hours)))
         );
+        address sampleRegistry = makeAddr("sampleRegistry");
+        assertEq(
+            validator.actionHashSetVerifierRegistry(sampleRegistry),
+            keccak256(abi.encode(keccak256("SetVerifierRegistry(address registry)"), sampleRegistry))
+        );
 
         // Verify controlDigest incorporates policyEpoch, authKind, and independent ownerNonce/emergencyNonce
         vm.prank(accountA);
@@ -1391,6 +1396,9 @@ contract ControlPlaneTest is Test {
 
         vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.NotInitialized.selector, uninit));
         validator.executeTimelockDelay(uninit);
+
+        vm.expectRevert(abi.encodeWithSelector(IHybridAgileValidator.NotInitialized.selector, uninit));
+        validator.setVerifierRegistry(uninit, address(0), "");
     }
 
     function test_malformedSignaturesAndRevertingVerifier_revertCleanly() public {

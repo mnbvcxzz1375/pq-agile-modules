@@ -1000,14 +1000,14 @@ contract HybridAgileValidator4337Test is Test {
             MessageHashUtils.toTypedDataHash(domain, expectedCtrlStruct)
         );
 
-        // Distinct canonical action hashes across all 8 signed control actions
+        // Distinct canonical action hashes across all 9 signed control actions
         IHybridAgileValidator.SlotConfig memory sampleSlot = IHybridAgileValidator.SlotConfig({
             signer: abi.encodePacked(eccSigner),
             frameVerifier: address(0),
             frameKey: bytes32(0),
             family: IHybridAgileValidator.AlgoFamily.CLASSICAL_ECC
         });
-        bytes32[10] memory hashes = [
+        bytes32[11] memory hashes = [
             validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.EMERGENCY),
             validator.actionHashFreeze(0, IHybridAgileValidator.AuthKind.ALL_ORIGINAL),
             validator.actionHashUnfreeze(0),
@@ -1020,7 +1020,8 @@ contract HybridAgileValidator4337Test is Test {
                 abi.encodePacked(address(mockVerifier), emergencySignerAddr),
                 IHybridAgileValidator.AlgoFamily.HASH_SLHDSA
             ),
-            validator.actionHashSetTimelockDelay(48 hours)
+            validator.actionHashSetTimelockDelay(48 hours),
+            validator.actionHashSetVerifierRegistry(makeAddr("reg"))
         ];
 
         for (uint256 i = 0; i < hashes.length; ++i) {

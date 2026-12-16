@@ -14,7 +14,7 @@
 
 ## Summary
 
-This PR introduces `ERC7913MlDsa44Adapter` (`1,470 B` runtime bytecode, MIT), a stateless ERC-7913 (`IERC7913SignatureVerifier`) adapter for `ZKNOX_dilithium` (standard NIST FIPS 204 ML-DSA-44, pure mode, empty context) designed for direct plug-and-play use with OpenZeppelin `SignatureChecker.isValidSignatureNow` and ERC-7579 / ERC-4337 smart accounts.
+This PR introduces `ERC7913MlDsa44Adapter` (`936 B` runtime bytecode at `optimizer_runs = 200`, MIT), a stateless ERC-7913 (`IERC7913SignatureVerifier`) adapter for `ZKNOX_dilithium` (standard NIST FIPS 204 ML-DSA-44, pure mode, empty context) designed for direct plug-and-play use with OpenZeppelin `SignatureChecker.isValidSignatureNow` and ERC-7579 / ERC-4337 smart accounts.
 
 ---
 
@@ -78,18 +78,18 @@ Key properties:
 
 ## Measured Gas & Calldata Numbers
 
-Measured on `solc 0.8.30`, `evm_version = "osaka"`, `via_ir = true`, `optimizer_runs = 1_000_000`, `isolate = true`, using real NIST FIPS 204 ML-DSA-44 vectors generated with `@noble/post-quantum` and ZKNox's `f1600_170.hex` Keccak-f[1600] helper (`ffi = false`):
+Measured on `solc 0.8.30`, `evm_version = "osaka"`, `via_ir = true`, split compiler profiles (`ERC7913MlDsa44Adapter` at `optimizer_runs = 200`, `ZKNOX_dilithium` at `optimizer_runs = 1_000_000`), `isolate = true`, using real NIST FIPS 204 ML-DSA-44 vectors generated with `@noble/post-quantum` and ZKNox's `f1600_170.hex` Keccak-f[1600] helper (`ffi = false`):
 
 | Measurement | Gas | Notes |
 |---|---:|---|
-| Runtime bytecode size | `1,470 B` | Initcode: `1,643 B` |
-| `ERC7913MlDsa44Adapter.verify` (unit test, first call) | `750,010` | Includes cold account warming (`mlDsaAdapter` + `f1600Helper`) + `keccak256(21,216 B)` commitment check + bounded `staticcall` to `ZKNOX_dilithium` |
-| `SignatureChecker.isValidSignatureNow` (unit test, warm second call) | `743,092` | Warm verifier & helper accounts through OpenZeppelin `SignatureChecker` |
-| Full 4337 `validateUserOp` (`ECDSA + ML-DSA-44`, cold) | `779,828` | `handleOps` calldata: `24,708 B` (`sig=23,936 B`, `78,510` tokens) |
-| Full 4337 `validateUserOp` (`P-256 EIP-7951 + ML-DSA-44`, cold) | `792,094` | `handleOps` calldata: `24,676 B` (`sig=23,904 B`, `78,475` tokens) |
+| Runtime bytecode size | `936 B` | Initcode: `1,108 B` (`optimizer_runs = 200`) |
+| `ERC7913MlDsa44Adapter.verify` (unit test, first call) | `750,110` | Includes cold account warming (`mlDsaAdapter` + `f1600Helper`) + `keccak256(21,216 B)` commitment check + bounded `staticcall` to `ZKNOX_dilithium` |
+| `SignatureChecker.isValidSignatureNow` (unit test, warm second call) | `743,275` | Warm verifier & helper accounts through OpenZeppelin `SignatureChecker` |
+| Full 4337 `validateUserOp` (`ECDSA + ML-DSA-44`, cold) | `780,261` | `handleOps` calldata: `24,708 B` (`sig=23,936 B`, `78,510` tokens) |
+| Full 4337 `validateUserOp` (`P-256 EIP-7951 + ML-DSA-44`, cold) | `792,760` | `handleOps` calldata: `24,676 B` (`sig=23,904 B`, `78,475` tokens) |
 
 ### Note on Calldata Layout vs. SSTORE2 (ZKNox ADR-007 / ADR-010 & EIP-8037)
-Passing the `21,216 B` `expandedPk` in calldata aligns directly with ZKNox's ADR-007 / ADR-010 rationale: avoiding multi-million-gas one-time SSTORE2 code-deposit costs (~4.3M+ gas today, and substantially more under state-creation gas repricings such as EIP-8037) keeps account creation and key rotation affordable. Under EIP-7623 (Pectra, `40 gas/nonzero B`), execution still dominates (`806,100` floor vs. `1,114,868` `validateUserOp` + standard calldata); under EIP-7976 (`64 gas/nonzero B`), L1 tx floors rise to `1,277,160` gas for `handleOps` (while L2 rollups avoid L1 calldata floors via EIP-4844 blobs). Accordingly, we intentionally keep this adapter calldata-backed with zero key-deployment overhead rather than proposing SSTORE2 as a default.
+Passing the `21,216 B` `expandedPk` in calldata aligns directly with ZKNox's ADR-007 / ADR-010 rationale: avoiding multi-million-gas one-time SSTORE2 code-deposit costs (~4.3M+ gas today, and substantially more under state-creation gas repricings such as EIP-8037) keeps account creation and key rotation affordable. Under EIP-7623 (Pectra, `40 gas/nonzero B`), execution still dominates (`806,100` floor vs. `1,115,301` `validateUserOp` + standard calldata); under EIP-7976 (`64 gas/nonzero B`), L1 tx floors rise to `1,277,160` gas for `handleOps` (while L2 rollups avoid L1 calldata floors via EIP-4844 blobs). Accordingly, we intentionally keep this adapter calldata-backed with zero key-deployment overhead rather than proposing SSTORE2 as a default.
 
 ---
 

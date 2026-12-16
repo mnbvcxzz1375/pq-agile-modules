@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs real go-ethereum@hegota-devnet-0 EIP-8141 end-to-end interop tests against
-# freshly compiled FrameEnvReal.yul, HybridAgileValidator, and ReferenceFrameAccount.
+# Runs real go-ethereum@hegota-devnet-0 EIP-8141 & public framepool end-to-end interop tests
+# against freshly compiled FrameEnvReal.yul, HybridAgileValidator, ReferenceFrameAccount,
+# and EmbeddedHybridFrameAccount.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GETH_DIR="${HEGOTA_GETH_DIR:-/tmp/hegota-work/go-ethereum}"

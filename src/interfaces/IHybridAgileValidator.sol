@@ -132,7 +132,8 @@ interface IHybridAgileValidator {
     /// @dev Thrown when the leading 20-byte EOA or ERC-7913 verifier address in a signer is `address(0)`.
     error ZeroSignerAddress();
 
-    /// @dev Thrown when a 20-byte EOA (codeless address) is configured for a post-quantum slot or emergency key.
+    /// @dev Thrown when a codeless or EIP-7702 delegated EOA is configured as a post-quantum signer/verifier (20 B or >20 B ERC-7913),
+    ///      emergency key, or post-quantum custom `frameVerifier`.
     error PostQuantumEOASignerNotAllowed();
 
     /// @dev Thrown when only one of `(frameVerifier, frameKey)` is populated (half-configured 8141 slot).
@@ -171,7 +172,7 @@ interface IHybridAgileValidator {
     // Lifecycle & Control-Plane Errors
     // -------------------------------------------------------------------------
 
-    /// @dev Thrown at construction if the `IFrameEnv` address is zero or has no deployed code.
+    /// @dev Thrown at construction if the `IFrameEnv` address is zero, has no deployed code, or is an EIP-7702 EOA.
     error InvalidFrameEnv(address frameEnv);
 
     /// @dev Thrown when first-time `onInstall` is called with empty initialization data.
@@ -221,6 +222,12 @@ interface IHybridAgileValidator {
 
     /// @dev Thrown when executing a timelock delay change while none is pending.
     error NoPendingDelayChange();
+
+    /// @dev Thrown when configuring a non-zero verifier-family registry that has no deployed contract code (or is an EIP-7702 EOA).
+    error InvalidVerifierRegistry(address registry);
+
+    /// @dev Thrown in strict registry mode when a verifier contract's attested family does not match the declared `AlgoFamily`.
+    error VerifierFamilyNotAttested(address verifier, AlgoFamily declared, AlgoFamily attested);
 
     // -------------------------------------------------------------------------
     // Lifecycle & Control-Plane Events
@@ -275,6 +282,11 @@ interface IHybridAgileValidator {
     /// @notice Emitted when a timelock shortening is queued behind the currently active delay.
     event TimelockDelayProposed(address indexed account, uint64 newDelay, uint64 executableAfter);
 
+    /// @notice Emitted when an account enables, updates, or clears its optional `IVerifierFamilyRegistry`.
+    event VerifierRegistryUpdated(
+        address indexed account, address indexed previousRegistry, address indexed newRegistry
+    );
+
     // -------------------------------------------------------------------------
     // Control-Plane Functions
     // -------------------------------------------------------------------------
@@ -318,9 +330,10 @@ interface IHybridAgileValidator {
     ///      installed `UNCONFIRMED` slot and any `FROZEN` remaining slots, consuming `ownerNonce`); self-call rejected.
     function confirmSwap(address account, bytes calldata signatures) external;
 
-    /// @notice Rolls back an `UNCONFIRMED` emergency swap to its `previousSlot` and increments `policyEpoch`.
+    /// @notice Rolls back an `UNCONFIRMED` emergency swap to its `previousSlot` (`SlotStatus.ACTIVE`) and increments `policyEpoch`.
     /// @dev Authorized strictly by `abi.encode(bytes[] sigsPerSlot)` from all remaining original slots (including frozen
     ///      ones) plus the replaced `previousSlot` at `unconfirmed.slotIndex` (consuming `ownerNonce`); self-call rejected.
+    ///      Any other slots that were `FROZEN` remain `FROZEN` until explicit `unfreeze`.
     function revertSwap(address account, bytes calldata signatures) external;
 
     /// @notice Immediately rotates the dedicated SLH-DSA emergency key.
@@ -328,7 +341,7 @@ interface IHybridAgileValidator {
     ///      consuming `ownerNonce`) or active-only self-call (`msg.sender == account` with empty `signatures`).
     ///      Reverts with `UnconfirmedSwapExists` while an unconfirmed emergency swap exists,
     ///      `EmergencySignerMatchesSlot` if `newEmergencySigner` matches any installed slot signer, and
-    ///      `PostQuantumEOASignerNotAllowed` if `newEmergencySigner` is a 20-byte EOA.
+    ///      `PostQuantumEOASignerNotAllowed` if the leading 20-byte verifier address is a codeless or EIP-7702 EOA.
     function rotateEmergencyKey(
         address account,
         bytes calldata newEmergencySigner,
@@ -346,6 +359,13 @@ interface IHybridAgileValidator {
 
     /// @notice Permissionlessly applies a queued timelock shortening once `block.timestamp >= executableAfter`.
     function executeTimelockDelay(address account) external;
+
+    /// @notice Enables, updates, or disables (`address(0)`) an account's optional `IVerifierFamilyRegistry`.
+    /// @dev Authorized by `abi.encode(bytes[] sigsPerSlot)` from all original slots (including frozen slots,
+    ///      consuming `ownerNonce`) or active-only self-call (`msg.sender == account` with empty `signatures`).
+    ///      Reverts with `UnconfirmedSwapExists` while an unconfirmed emergency swap exists. When `registry != address(0)`,
+    ///      immediately verifies that all currently installed slots and `emergencySigner` are attested by `registry`.
+    function setVerifierRegistry(address account, address registry, bytes calldata signatures) external;
 
     // -------------------------------------------------------------------------
     // Digest & View Functions
@@ -373,6 +393,9 @@ interface IHybridAgileValidator {
 
     /// @notice Returns `true` if `account` has at least one active installation reference (`installCount > 0`).
     function isInitialized(address account) external view returns (bool);
+
+    /// @notice Returns the optional `IVerifierFamilyRegistry` configured for `account` (`address(0)` if unset).
+    function verifierRegistry(address account) external view returns (address);
 
     // -------------------------------------------------------------------------
     // Deterministic Action-Hash Helpers (for Off-Chain Signing & Fixtures)
@@ -407,4 +430,7 @@ interface IHybridAgileValidator {
 
     /// @notice Returns the canonical action hash for `setTimelockDelay(newDelay)` bound into `controlDigest`.
     function actionHashSetTimelockDelay(uint64 newDelay) external pure returns (bytes32);
+
+    /// @notice Returns the canonical action hash for `setVerifierRegistry(registry)` bound into `controlDigest`.
+    function actionHashSetVerifierRegistry(address registry) external pure returns (bytes32);
 }
