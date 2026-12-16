@@ -1,0 +1,39 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+
+solc = "0.8.30"
+evm_version = "osaka"
+via_ir = true
+optimizer = true
+optimizer_runs = 1000000
+ffi = false
+isolate = true
+
+gas_limit = 9223372036854775807
+memory_limit = 4294967296
+
+fs_permissions = [
+    { access = "read", path = "./test/fixtures" },
+    { access = "read", path = "./lib/ethdilithium/test/f1600_170.hex" },
+]
+
+remappings = [
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "ethdilithium/=lib/ethdilithium/src/",
+    "InterfaceVerifier/=lib/ethdilithium/lib/InterfaceVerifier/src/",
+    "sstore2/=lib/ethdilithium/lib/sstore2/contracts/",
+    "slhdsa-solidity/=lib/slhdsa-solidity/src/",
+    "pq-verifier-interface/=lib/slhdsa-solidity/lib/pq-verifier-interface/src/",
+    "account-abstraction/=lib/account-abstraction/contracts/",
+    "forge-std/=lib/forge-std/src/",
+]
+
+# Standalone Yul object with EIP-8141 verbatim opcodes (Foundry's solar parser only handles Solidity ASTs).
+# Compile separately with: solc --strict-assembly --evm-version osaka --optimize --bin src/frame/FrameEnvReal.yul
+skip = ["src/frame/FrameEnvReal.yul"]
+
+[fmt]
+ignore = ["src/frame/FrameEnvReal.yul"]
