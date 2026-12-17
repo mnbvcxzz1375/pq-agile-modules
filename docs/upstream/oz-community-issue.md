@@ -73,17 +73,17 @@ All measurements use real NIST verifiers on `solc 0.8.30`, `evm_version = "osaka
 
 | Operation | Cold Exec Gas | Calldata (B) | EIP-7623 Floor | EIP-7976 Tx Floor | Notes |
 |---|---:|---:|---:|---:|---|
-| `validateUserOp` (`ECDSA + ML-DSA-44`) | 780,261 | 24,708 | 806,100 | 1,277,160 | Real ZKNox `ZKNOX_dilithium`; `handleOps` calldata |
-| `validateUserOp` (`P-256 + ML-DSA-44`) | 792,760 | 24,676 | 805,750 | 1,276,600 | OZ `ERC7913P256Verifier` (`0x100`) — only +12,499 gas over ECDSA |
+| `validateUserOp` (`ECDSA + ML-DSA-44`) | 837,952 | 24,708 | 806,100 | 1,277,160 | Real ZKNox `ZKNOX_dilithium` (incl. `< q` canonical check); `handleOps` calldata |
+| `validateUserOp` (`P-256 + ML-DSA-44`) | 850,451 | 24,676 | 805,750 | 1,276,600 | OZ `ERC7913P256Verifier` (`0x100`) — only +12,499 gas over ECDSA |
 | `validateUserOp` (`ECDSA + SLH-DSA-128s`) | 1,863,884 | 8,932 | 350,500 | 548,200 | Real Skale `SLHDSAVerifier`; `handleOps` calldata |
-| `validateUserOp` (`ML-DSA-44 + SLH-DSA-128s`) | 2,642,007 | 32,484 | 1,116,810 | 1,774,296 | Pure-PQ Q-Day bunker; `handleOps` calldata |
+| `validateUserOp` (`ML-DSA-44 + SLH-DSA-128s`) | 2,699,698 | 32,484 | 1,116,810 | 1,774,296 | Pure-PQ Q-Day bunker; `handleOps` calldata |
 | Control `freeze` (`SLH-DSA-128s` emergency) | 1,964,530 | 8,036 | 337,070 | 526,712 | Complete direct call (no 4337 mempool limit) |
 | Control `executeSwap` (permissionless) | 243,524 | 36 | 22,080 | 22,728 | Saves `unconfirmed.previousSlot` |
-| Control `revertSwap` (`ECDSA + ML-DSA-44`) | 839,874 | 24,036 | 797,310 | 1,263,096 | Complete direct call; rolls back unconfirmed emergency swap |
+| Control `revertSwap` (`ECDSA + ML-DSA-44`) | 897,565 | 24,036 | 797,310 | 1,263,096 | Complete direct call; rolls back unconfirmed emergency swap |
 
 - **Calldata floor vs. `handleOps` boundary**: The 4337 rows report `validateUserOp` execution gas only (excluding `EntryPoint.handleOps` outer loop and inner `account.execute()` execution gas) alongside full `EntryPoint.handleOps([op], beneficiary)` calldata floors. Under EIP-7976 (`64 gas/nonzero B`), direct ML-DSA control calls (`cancelSwap`, `revertSwap`) are strictly floor-bound (`1,263,144` / `1,263,096` gas), while full `handleOps` transactions depend on inner call gas (and L2 rollups avoid L1 calldata floors via blobs).
 - **Bytecode size**: Full dual-target (Type 1 + Type 11 + `setVerifierRegistry`) `HybridAgileValidator` measures **`19,635 B` runtime** (`20,295 B` initcode) under `optimizer_runs = 200` — leaving **`4,941 B` of EIP-170 margin** while keeping upstream PQ verifiers at `1,000,000` runs (`<= +0.09%` runtime gas delta across all real PQ `validateUserOp` benchmarks).
-- **Test, Real Multi-Wallet & Invariant suite**: **135/135 Foundry tests** (13 suites via `forge test --list --json`) passing, plus a **live Anvil 3-wallet upstream ERC-7579 interoperability suite** (`./scripts/run_wallet_interop.sh`) installing ONE shared `HybridAgileValidator` on real Rhinestone Safe7579 + Safe v1.4.1, Biconomy Nexus v1.2.1, and OpenZeppelin `AccountERC7579` v5.7 against canonical EntryPoint v0.7.0, plus a Foundry stateful invariant suite (`256 runs × 64 depth = 16,384 calls` across 19 handler selectors, `0` reverts).
+- **Test, Real Multi-Wallet & Invariant suite**: **136/136 Foundry tests** (13 suites via `forge test --list --json`) passing, plus a **live Anvil 3-wallet upstream ERC-7579 interoperability suite** (`./scripts/run_wallet_interop.sh`) installing ONE shared `HybridAgileValidator` on real Rhinestone Safe7579 + Safe v1.4.1, Biconomy Nexus v1.2.1, and OpenZeppelin `AccountERC7579` v5.7 against canonical EntryPoint v0.7.0, plus a Foundry stateful invariant suite (`256 runs × 64 depth = 16,384 calls` across 19 handler selectors, `0` reverts).
 
 ---
 

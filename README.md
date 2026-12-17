@@ -100,7 +100,7 @@ pq-agile-modules/
 │   │   ├── ReferenceFrameAccount.sol   # Per-instance modular ERC-8286 account (11,389 B)
 │   │   └── EmbeddedHybridFrameAccount.sol # EIP-8141 public-framepool hybrid account (23,656 B)
 │   └── verifiers/
-│       ├── ERC7913MlDsa44Adapter.sol   # Non-reverting commitment-key NIST ML-DSA-44 adapter (936 B)
+│       ├── ERC7913MlDsa44Adapter.sol   # Canonical non-reverting NIST ML-DSA-44 adapter (1,312 B)
 │       ├── ERC7913SlhDsa128sAdapter.sol# Non-reverting NIST SLH-DSA-SHA2-128s adapter (800 B)
 │       └── VerifierFamilyRegistry.sol  # Append-only + revocable verifier-family registry (1,336 B)
 ├── test/
@@ -151,7 +151,7 @@ git submodule update --init --recursive
 forge test --summary
 ```
 
-All **13 test suites (135/135 tests** via `forge test --list --json`: 130 unit/integration/benchmark tests + 5 stateful invariants) — unit, verifier registry, embedded account, real-crypto ERC-4337 integration, EIP-8141 integration, 3-wallet compatibility, stateful invariant fuzzing, and gas benchmarks — run deterministically with `ffi = false` and `isolate = true`.
+All **13 test suites (136/136 tests** via `forge test --list --json`: 131 unit/integration/benchmark tests + 5 stateful invariants) — unit, verifier registry, embedded account, real-crypto ERC-4337 integration, EIP-8141 integration, 3-wallet compatibility, stateful invariant fuzzing, and gas benchmarks — run deterministically with `ffi = false` and `isolate = true`.
 
 ### Run Real `go-ethereum@hegota-devnet-0` EIP-8141 Interop & Public `framepool` Tests
 
@@ -215,6 +215,6 @@ See [`LICENSES.md`](./LICENSES.md) for the complete pinned SHA table, external i
 This repository is structured to feed four standalone contributions back to Ethereum standards and ecosystem libraries:
 
 1. **Ethereum Magicians (ERC-8286)**: [`docs/upstream/erc-8286-reference-post.md`](./docs/upstream/erc-8286-reference-post.md) — Clean-room MIT ERC-8286 reference account + dual-type validator + real `go-ethereum@hegota-devnet-0` interop & public `framepool` findings.
-2. **OpenZeppelin `community-contracts`**: [`docs/upstream/oz-community-issue.md`](./docs/upstream/oz-community-issue.md) — Proposal for cross-family hybrid validation + freeze/policyEpoch + capped emergency swap + optional `IVerifierFamilyRegistry`.
-3. **ZKNox `ETHDILITHIUM`**: [`docs/upstream/zknox-erc7913-pr.md`](./docs/upstream/zknox-erc7913-pr.md) — PR pitch for `ERC7913MlDsa44Adapter` (32-byte `keccak256(expandedPk)` commitment key + non-reverting bounded-32 B `staticcall` wrapper catching `BadPubKeyBlob`).
+2. **OpenZeppelin `openzeppelin-accounts`**: [`docs/upstream/oz-community-issue.md`](./docs/upstream/oz-community-issue.md) — Proposal for cross-family hybrid validation + freeze/policyEpoch + capped emergency swap + optional `IVerifierFamilyRegistry`.
+3. **ZKNox `ETHDILITHIUM`**: [`docs/upstream/zknox-erc7913-pr.md`](./docs/upstream/zknox-erc7913-pr.md) — PR pitch for `ERC7913MlDsa44Adapter` (32-byte `keccak256(expandedPk)` commitment key + SWAR `< q` anti-aliasing + non-reverting bounded-32 B `staticcall` wrapper catching `BadPubKeyBlob` / `BadHelper`).
 4. **Ethereum Foundation Kohaku**: [`docs/upstream/kohaku-killswitch-note.md`](./docs/upstream/kohaku-killswitch-note.md) — Technical note on the SLH-DSA-128s emergency freeze + capped single-slot timelocked swap + `confirmSwap`/`revertSwap` killswitch design.

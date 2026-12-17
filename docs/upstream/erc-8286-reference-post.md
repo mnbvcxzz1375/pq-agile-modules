@@ -41,7 +41,7 @@ We built and tested a clean-room, MIT-licensed reference implementation of **ERC
 
 ### Adversarial & End-to-End Test Coverage
 
-All **135/135 Foundry tests** (13 suites via `forge test --list --json`, `ffi = false`, `isolate = true`) AND **8/8 real Hegotá Go interop tests** pass. Specifically for ERC-8286 / S7 security:
+All **136/136 Foundry tests** (13 suites via `forge test --list --json`, `ffi = false`, `isolate = true`) AND **8/8 real Hegotá Go interop tests** pass. Specifically for ERC-8286 / S7 security:
 
 - `test/unit/ReferenceFrameAccount.t.sol` & `test/unit/EmbeddedHybridFrameAccount.t.sol`:
   - `test_S7_defaultFrameSpoofing0xaaCallerRevertsOnVerifyAndExecute`: confirms `msg.sender == 0xaa` carries zero authorization in a `DEFAULT` frame (both `verify()` and `execute()` revert; constructor also rejects `entryPoint_ == 0xaa` and codeless or EIP-7702 `frameEnv_`).

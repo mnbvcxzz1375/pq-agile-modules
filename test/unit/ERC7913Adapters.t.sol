@@ -14,6 +14,7 @@ contract MockRawReturnVerifier {
     enum Mode {
         RETURN_RAW,
         REVERT_CUSTOM,
+        REVERT_BOMB,
         PANIC_DIV_ZERO,
         ATTEMPT_SSTORE
     }
@@ -33,6 +34,11 @@ contract MockRawReturnVerifier {
         mode = Mode.REVERT_CUSTOM;
     }
 
+    function setRevertBomb(bytes calldata data) external {
+        mode = Mode.REVERT_BOMB;
+        rawReturn = data;
+    }
+
     function setPanicDivZero() external {
         mode = Mode.PANIC_DIV_ZERO;
     }
@@ -45,6 +51,12 @@ contract MockRawReturnVerifier {
     fallback() external {
         if (mode == Mode.REVERT_CUSTOM) {
             revert MockBoom();
+        }
+        if (mode == Mode.REVERT_BOMB) {
+            bytes memory rev = rawReturn;
+            assembly ("memory-safe") {
+                revert(add(rev, 32), mload(rev))
+            }
         }
         if (mode == Mode.PANIC_DIV_ZERO) {
             uint256 zero = 0;
@@ -72,6 +84,8 @@ contract ERC7913AdaptersTest is Test {
     bytes4 internal constant MAGIC = IERC7913SignatureVerifier.verify.selector;
     bytes4 internal constant INVALID = bytes4(0xffffffff);
     bytes4 internal constant BAD_PUBKEY_BLOB_SELECTOR = bytes4(keccak256("BadPubKeyBlob()"));
+    bytes4 internal constant BAD_HELPER_SELECTOR = bytes4(keccak256("BadHelper()"));
+    uint32 internal constant MLDSA_Q = 8380417;
 
     bytes32 internal constant UNIT_DIGEST_1 = keccak256("pq-agile-unit-digest-1");
     bytes32 internal constant UNIT_DIGEST_2 = keccak256("pq-agile-unit-digest-2");
@@ -99,12 +113,38 @@ contract ERC7913AdaptersTest is Test {
         cachedSlhVec1 = PQFixtureHelper.loadSlhDsaVector("unit_emergency1_digest1");
     }
 
+    /// @dev Writes `laneVal` into 32-bit lane `lane` (0 = least significant, 7 = most significant)
+    ///      of the 256-bit word at `wordByteOffset` inside `blob`.
+    function _setLane(bytes memory blob, uint256 wordByteOffset, uint256 lane, uint32 laneVal) internal pure {
+        uint256 word;
+        assembly ("memory-safe") {
+            word := mload(add(add(blob, 32), wordByteOffset))
+        }
+        uint256 shift = lane * 32;
+        word = (word & ~(uint256(0xffffffff) << shift)) | (uint256(laneVal) << shift);
+        assembly ("memory-safe") {
+            mstore(add(add(blob, 32), wordByteOffset), word)
+        }
+    }
+
+    function _getLane(bytes memory blob, uint256 wordByteOffset, uint256 lane) internal pure returns (uint32) {
+        uint256 word;
+        assembly ("memory-safe") {
+            word := mload(add(add(blob, 32), wordByteOffset))
+        }
+        return uint32((word >> (lane * 32)) & 0xffffffff);
+    }
+
     // -------------------------------------------------------------------------
     // Constructor & Constants Checks
     // -------------------------------------------------------------------------
 
-    function test_constructors_revertOnZeroAddressOrNoCode() public {
+    function test_constructors_revertOnZeroCodelessOrEip7702() public {
         address eoa = address(0xBEEF);
+        address delegatedMl = address(0x7702);
+        address delegatedSlh = address(0x7703);
+        vm.etch(delegatedMl, abi.encodePacked(hex"ef0100", address(dilithium)));
+        vm.etch(delegatedSlh, abi.encodePacked(hex"ef0100", slhVerifier));
 
         vm.expectRevert(abi.encodeWithSelector(ERC7913MlDsa44Adapter.InvalidVerifier.selector, address(0)));
         new ERC7913MlDsa44Adapter(address(0));
@@ -112,24 +152,105 @@ contract ERC7913AdaptersTest is Test {
         vm.expectRevert(abi.encodeWithSelector(ERC7913MlDsa44Adapter.InvalidVerifier.selector, eoa));
         new ERC7913MlDsa44Adapter(eoa);
 
+        vm.expectRevert(abi.encodeWithSelector(ERC7913MlDsa44Adapter.InvalidVerifier.selector, delegatedMl));
+        new ERC7913MlDsa44Adapter(delegatedMl);
+
         vm.expectRevert(abi.encodeWithSelector(ERC7913SlhDsa128sAdapter.InvalidVerifier.selector, address(0)));
         new ERC7913SlhDsa128sAdapter(address(0));
 
         vm.expectRevert(abi.encodeWithSelector(ERC7913SlhDsa128sAdapter.InvalidVerifier.selector, eoa));
         new ERC7913SlhDsa128sAdapter(eoa);
 
+        vm.expectRevert(abi.encodeWithSelector(ERC7913SlhDsa128sAdapter.InvalidVerifier.selector, delegatedSlh));
+        new ERC7913SlhDsa128sAdapter(delegatedSlh);
+
         assertEq(MAGIC, bytes4(0x024ad318));
         assertEq(mlDsaAdapter.DILITHIUM_VERIFIER(), address(dilithium));
+        assertEq(mlDsaAdapter.PK_HASH_LEN(), 32);
         assertEq(mlDsaAdapter.EXPANDED_PK_LEN(), 21216);
         assertEq(mlDsaAdapter.RAW_SIG_LEN(), 2420);
+        assertEq(mlDsaAdapter.SIGNATURE_LEN(), 23636);
         assertEq(slhAdapter.SLH_VERIFIER(), address(slhVerifier));
         assertEq(slhAdapter.PK_LEN(), 32);
         assertEq(slhAdapter.SIG_LEN(), 7856);
+
+        // Positive negative-case check: a 23-byte contract with a non-0xef0100 prefix is NOT EIP-7702 and is accepted.
+        address nonDelegated23 = address(0x7704);
+        vm.etch(nonDelegated23, abi.encodePacked(hex"600080", address(dilithium)));
+        assertEq(new ERC7913MlDsa44Adapter(nonDelegated23).DILITHIUM_VERIFIER(), nonDelegated23);
+        assertEq(new ERC7913SlhDsa128sAdapter(nonDelegated23).SLH_VERIFIER(), nonDelegated23);
     }
 
     // -------------------------------------------------------------------------
     // ML-DSA-44 (NIST FIPS 204) Adapter Tests
     // -------------------------------------------------------------------------
+
+    function test_mlDsa44Adapter_computeKeyCommitmentAndLaneBoundaries() public {
+        PQFixtureHelper.MlDsaVector memory v1 = cachedMlVec1;
+        assertEq(mlDsaAdapter.computeKeyCommitment(v1.expandedPk), v1.pkHash);
+
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment("");
+
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(new bytes(21215));
+
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(new bytes(21217));
+
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(new bytes(21216));
+
+        bytes memory badPolyHeader = bytes.concat(v1.expandedPk);
+        badPolyHeader[7 * 1056 + 31] = 0x21;
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(badPolyHeader);
+
+        // Dirty upper byte in polynomial length header word must also fail.
+        bytes memory dirtyPolyHeader = bytes.concat(v1.expandedPk);
+        dirtyPolyHeader[7 * 1056] = 0x01;
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(dirtyPolyHeader);
+
+        bytes memory badTrHeader = bytes.concat(v1.expandedPk);
+        badTrHeader[20 * 1056 + 31] = 0x3f;
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(badTrHeader);
+
+        // Dirty upper byte in `tr` length header word must also fail.
+        bytes memory dirtyTrHeader = bytes.concat(v1.expandedPk);
+        dirtyTrHeader[20 * 1056] = 0x01;
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(dirtyTrHeader);
+
+        // Exhaustive boundary checks across all 8 packed 32-bit lanes:
+        // q - 1 accepted; q, 0x007fffff (max slack-only catch), 0x00800000, max u32 rejected.
+        for (uint256 lane = 0; lane < 8; ++lane) {
+            bytes memory maxValid = bytes.concat(v1.expandedPk);
+            _setLane(maxValid, 32, lane, MLDSA_Q - 1);
+            assertEq(mlDsaAdapter.computeKeyCommitment(maxValid), keccak256(maxValid));
+
+            bytes memory eqQ = bytes.concat(v1.expandedPk);
+            _setLane(eqQ, 32, lane, MLDSA_Q);
+            vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+            mlDsaAdapter.computeKeyCommitment(eqQ);
+
+            bytes memory maxLow23 = bytes.concat(v1.expandedPk);
+            _setLane(maxLow23, 64, lane, 0x007fffff);
+            vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+            mlDsaAdapter.computeKeyCommitment(maxLow23);
+
+            bytes memory bit23 = bytes.concat(v1.expandedPk);
+            _setLane(bit23, 19 * 1056 + 32 + 31 * 32, lane, 0x00800000);
+            vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+            mlDsaAdapter.computeKeyCommitment(bit23);
+
+            bytes memory maxU32 = bytes.concat(v1.expandedPk);
+            _setLane(maxU32, 32, lane, type(uint32).max);
+            vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+            mlDsaAdapter.computeKeyCommitment(maxU32);
+        }
+    }
 
     function test_mlDsa44Adapter_validSignaturePassesThroughSignatureChecker() public view {
         // Assert exact ZKNox F1600 runtime codehash binding (zero FFI)
@@ -192,13 +313,14 @@ contract ERC7913AdaptersTest is Test {
             assertFalse(SignatureChecker.isValidSignatureNow(signer1, v1.digest, flippedSig));
         }
 
-        // 3. Wrong pkHash (distinct key2's pkHash with key1's expandedPk || sig)
+        // 3. Wrong pkHash (distinct key2's pkHash and all-zero 32-byte key with key1's expandedPk || sig)
         assertEq(mlDsaAdapter.verify(abi.encodePacked(v2.pkHash), v1.digest, envelopeSig), INVALID);
         assertFalse(
             SignatureChecker.isValidSignatureNow(
                 abi.encodePacked(address(mlDsaAdapter), v2.pkHash), v1.digest, envelopeSig
             )
         );
+        assertEq(mlDsaAdapter.verify(new bytes(32), v1.digest, envelopeSig), INVALID);
 
         // 4. Flipped bit inside expandedPk fails commitment check
         bytes memory mutatedPkSig = bytes.concat(envelopeSig);
@@ -213,11 +335,44 @@ contract ERC7913AdaptersTest is Test {
         assertEq(mlDsaAdapter.verify(key1, v1.digest, new bytes(23637)), INVALID);
     }
 
-    function test_mlDsa44Adapter_catchesInnerBadPubKeyBlobRevert() public {
+    function test_mlDsa44Adapter_rejectsKeyAliasingAndCatchesInnerReverts() public {
         PQFixtureHelper.MlDsaVector memory v1 = cachedMlVec1;
 
-        // Case A: 21,216-byte blob with corrupted polynomial length header word (polynomial 7 length != 32).
-        // Calling ZKNOX_dilithium directly reverts with BadPubKeyBlob().
+        // Case A: Permissionless ERC-7913 key-aliasing regression (`orig + q` in A_hat[0][0] lane 0 and t1[0] lane 3).
+        // Raw ZKNOX_dilithium accepts `orig + q` directly due to dot-kernel lane headroom, which would
+        // create >= 2^3072 distinct commitments for one honest keypair; the adapter rejects it everywhere.
+        bytes memory aliasedPk = bytes.concat(v1.expandedPk);
+        uint32 origCoeff = _getLane(aliasedPk, 32, 0);
+        _setLane(aliasedPk, 32, 0, origCoeff + MLDSA_Q);
+        bytes32 aliasedHash = keccak256(aliasedPk);
+        assertTrue(aliasedHash != v1.pkHash);
+
+        assertEq(dilithium.verify(aliasedPk, v1.digest, v1.signature), MAGIC);
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(aliasedPk);
+        bytes memory aliasedEnvelope = abi.encodePacked(aliasedPk, v1.signature);
+        assertEq(mlDsaAdapter.verify(abi.encodePacked(aliasedHash), v1.digest, aliasedEnvelope), INVALID);
+        assertFalse(
+            SignatureChecker.isValidSignatureNow(
+                abi.encodePacked(address(mlDsaAdapter), aliasedHash), v1.digest, aliasedEnvelope
+            )
+        );
+
+        bytes memory aliasedT1Pk = bytes.concat(v1.expandedPk);
+        uint32 origT1 = _getLane(aliasedT1Pk, 16 * 1056 + 32, 3);
+        _setLane(aliasedT1Pk, 16 * 1056 + 32, 3, origT1 + MLDSA_Q);
+        bytes32 aliasedT1Hash = keccak256(aliasedT1Pk);
+        vm.expectRevert(ERC7913MlDsa44Adapter.InvalidExpandedPubKey.selector);
+        mlDsaAdapter.computeKeyCommitment(aliasedT1Pk);
+        assertEq(
+            mlDsaAdapter.verify(
+                abi.encodePacked(aliasedT1Hash), v1.digest, abi.encodePacked(aliasedT1Pk, v1.signature)
+            ),
+            INVALID
+        );
+
+        // Case B: 21,216-byte blob with corrupted polynomial length header word (polynomial 7 length != 32).
+        // Calling ZKNOX_dilithium directly reverts with BadPubKeyBlob(); adapter returns 0xffffffff (S9).
         bytes memory badHeaderPk = bytes.concat(v1.expandedPk);
         badHeaderPk[7 * 1056 + 31] = 0x21;
         bytes32 badHeaderHash = keccak256(badHeaderPk);
@@ -225,7 +380,6 @@ contract ERC7913AdaptersTest is Test {
         vm.expectRevert(BAD_PUBKEY_BLOB_SELECTOR);
         dilithium.verify(badHeaderPk, v1.digest, v1.signature);
 
-        // Adapter catches inner revert via staticcall and returns 0xffffffff without reverting (S9).
         bytes memory badHeaderEnvelope = abi.encodePacked(badHeaderPk, v1.signature);
         assertEq(mlDsaAdapter.verify(abi.encodePacked(badHeaderHash), v1.digest, badHeaderEnvelope), INVALID);
         assertFalse(
@@ -234,7 +388,7 @@ contract ERC7913AdaptersTest is Test {
             )
         );
 
-        // Case B: All-zero 21,216-byte blob whose keccak256 matches `key` also triggers BadPubKeyBlob().
+        // Case C: All-zero 21,216-byte blob whose keccak256 matches `key` also triggers BadPubKeyBlob().
         bytes memory zeroPk = new bytes(21216);
         bytes32 zeroHash = keccak256(zeroPk);
         vm.expectRevert(BAD_PUBKEY_BLOB_SELECTOR);
@@ -243,18 +397,25 @@ contract ERC7913AdaptersTest is Test {
             mlDsaAdapter.verify(abi.encodePacked(zeroHash), v1.digest, abi.encodePacked(zeroPk, v1.signature)), INVALID
         );
 
-        // Case C: 21,216-byte blob with valid headers but out-of-range polynomial coefficient (>= q, 0xffffffff)
-        // whose keccak256 matches `key` must also return 0xffffffff without reverting.
+        // Case D: Valid headers with out-of-range polynomial coefficient (0xffffffff >= q) returns 0xffffffff.
         bytes memory badCoeffPk = bytes.concat(v1.expandedPk);
-        badCoeffPk[32] = 0xff;
-        badCoeffPk[33] = 0xff;
-        badCoeffPk[34] = 0xff;
-        badCoeffPk[35] = 0xff;
+        _setLane(badCoeffPk, 32, 7, type(uint32).max);
         bytes32 badCoeffHash = keccak256(badCoeffPk);
         assertEq(
             mlDsaAdapter.verify(abi.encodePacked(badCoeffHash), v1.digest, abi.encodePacked(badCoeffPk, v1.signature)),
             INVALID
         );
+
+        // Case E: Real ZKNOX_dilithium BadHelper() revert (corrupted f1600Helper codehash) is caught via staticcall.
+        uint256 snap = vm.snapshotState();
+        vm.etch(f1600Helper, hex"00");
+        vm.expectRevert(BAD_HELPER_SELECTOR);
+        dilithium.verify(v1.expandedPk, v1.digest, v1.signature);
+        assertEq(
+            mlDsaAdapter.verify(abi.encodePacked(v1.pkHash), v1.digest, abi.encodePacked(v1.expandedPk, v1.signature)),
+            INVALID
+        );
+        vm.revertToState(snap);
     }
 
     function test_mlDsa44Adapter_neverRevertsOnMalformedInput(bytes memory key, bytes32 digest, bytes memory sig)
@@ -266,7 +427,7 @@ contract ERC7913AdaptersTest is Test {
     }
 
     /// @dev Fuzzes exact-length (21,216 B) mutated expanded public keys with matching keccak256 commitment
-    ///      so every run reaches `ZKNOX_dilithium.verify` (exercising both `BadPubKeyBlob` and bad-coeff paths).
+    ///      so every run exercises the adapter's canonicality filter and/or `ZKNOX_dilithium.verify`.
     function test_mlDsa44Adapter_neverRevertsOnMutatedCommittedBlob(uint256 offset, uint8 xorMask) public view {
         vm.assume(xorMask != 0);
         bytes memory mutatedPk = bytes.concat(cachedMlVec1.expandedPk);
@@ -395,9 +556,9 @@ contract ERC7913AdaptersTest is Test {
         ERC7913MlDsa44Adapter mockMl = new ERC7913MlDsa44Adapter(address(mock));
         ERC7913SlhDsa128sAdapter mockSlh = new ERC7913SlhDsa128sAdapter(address(mock));
 
-        bytes memory dummyPk21216 = new bytes(21216);
-        bytes memory mlKey = abi.encodePacked(keccak256(dummyPk21216));
-        bytes memory mlSig = new bytes(23636);
+        // Use canonical expandedPk so every ML-DSA-44 test reaches `mock`.
+        bytes memory mlKey = abi.encodePacked(cachedMlVec1.pkHash);
+        bytes memory mlSig = abi.encodePacked(cachedMlVec1.expandedPk, cachedMlVec1.signature);
 
         bytes memory slhKey = new bytes(32);
         bytes memory slhSig = new bytes(7856);
@@ -407,17 +568,22 @@ contract ERC7913AdaptersTest is Test {
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 2. Inner arithmetic panic -> 0xffffffff
+        // 2. Inner 64 KB revert bomb (bounded staticcall never copies revert payload) -> 0xffffffff
+        mock.setRevertBomb(new bytes(65536));
+        assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
+        assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
+
+        // 3. Inner arithmetic panic -> 0xffffffff
         mock.setPanicDivZero();
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 3. Empty returndata -> 0xffffffff
+        // 4. Empty returndata -> 0xffffffff
         mock.setReturnRaw("");
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 4. 4-byte unpadded magic and 31-byte truncated returndata -> 0xffffffff
+        // 5. 4-byte unpadded magic and 31-byte truncated returndata -> 0xffffffff
         mock.setReturnRaw(abi.encodePacked(MAGIC));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
@@ -426,32 +592,39 @@ contract ERC7913AdaptersTest is Test {
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 5. Returndata length != 32 (64 bytes, even with valid first word) -> 0xffffffff
+        // 6. Returndata length != 32 (64 bytes, even with valid first word) -> 0xffffffff
         mock.setReturnRaw(abi.encode(MAGIC, uint256(0)));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         mock.setReturnRaw(abi.encode(true, uint256(0)));
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 6. Large 64 KB returnbomb (bounded 32 B staticcall never copies excess returndata or OOGs) -> 0xffffffff
+        // 7. Large 64 KB returnbomb (bounded 32 B staticcall never copies excess returndata or OOGs) -> 0xffffffff
         bytes memory returnBomb = new bytes(65536);
-        returnBomb[0] = bytes1(uint8(bytes4(MAGIC)[0]));
-        returnBomb[1] = bytes1(uint8(bytes4(MAGIC)[1]));
-        returnBomb[2] = bytes1(uint8(bytes4(MAGIC)[2]));
-        returnBomb[3] = bytes1(uint8(bytes4(MAGIC)[3]));
+        returnBomb[0] = MAGIC[0];
+        returnBomb[1] = MAGIC[1];
+        returnBomb[2] = MAGIC[2];
+        returnBomb[3] = MAGIC[3];
         mock.setReturnRaw(returnBomb);
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
+
+        bytes memory slhReturnBomb = new bytes(65536);
+        slhReturnBomb[31] = 0x01;
+        mock.setReturnRaw(slhReturnBomb);
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 7. Dirty trailing padding on bytes4 (would revert abi.decode(..., (bytes4))) -> 0xffffffff
+        // 8. Dirty trailing padding on bytes4 and right-aligned selector -> 0xffffffff
         bytes32 dirtyMagic = bytes32(MAGIC) | bytes32(uint256(1));
         mock.setReturnRaw(abi.encode(dirtyMagic));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
 
-        // 8. Non-canonical bool uint256(2) (would revert abi.decode(..., (bool))) -> 0xffffffff
+        mock.setReturnRaw(abi.encode(bytes32(uint256(uint32(MAGIC)))));
+        assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
+
+        // 9. Non-canonical bool uint256(2) (would revert abi.decode(..., (bool))) -> 0xffffffff
         mock.setReturnRaw(abi.encode(uint256(2)));
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
 
-        // 9. S10 STATICCALL enforcement: inner SSTORE fails cleanly on BOTH adapters without mutating state
+        // 10. S10 STATICCALL enforcement: inner SSTORE fails cleanly on BOTH adapters without mutating state
         mock.setAttemptSstore(abi.encode(MAGIC));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), INVALID);
         assertEq(mock.sstoreProbe(), 0);
@@ -460,7 +633,7 @@ contract ERC7913AdaptersTest is Test {
         assertEq(mockSlh.verify(slhKey, UNIT_DIGEST_1, slhSig), INVALID);
         assertEq(mock.sstoreProbe(), 0);
 
-        // 10. Exact canonical 32-byte return succeeds
+        // 11. Exact canonical 32-byte return succeeds
         mock.setReturnRaw(abi.encode(MAGIC));
         assertEq(mockMl.verify(mlKey, UNIT_DIGEST_1, mlSig), MAGIC);
         mock.setReturnRaw(abi.encode(true));
