@@ -76,8 +76,8 @@ Measured in `test/bench/GasBenchmarks.t.sol` (`solc 0.8.30`, `via_ir = true`, sp
 | `proposeSwap` (`SLH-DSA-128s` emergency) | 2,103,473 | 8,292 | 340,920 | 532,872 |
 | `executeSwap` (permissionless, emergency path) | 243,524 | 36 | 22,080 | 22,728 |
 | `confirmSwap` (`ECDSA + SLH-DSA-128s`) | 1,946,277 | 8,260 | 341,170 | 533,272 |
-| `cancelSwap` (`ECDSA + ML-DSA-44`) | 818,462 | 24,036 | 797,340 | 1,263,144 |
-| `revertSwap` (`ECDSA + ML-DSA-44`) | 839,874 | 24,036 | 797,310 | 1,263,096 |
+| `cancelSwap` (`ECDSA + ML-DSA-44`) | 876,153 | 24,036 | 797,340 | 1,263,144 |
+| `revertSwap` (`ECDSA + ML-DSA-44`) | 897,565 | 24,036 | 797,310 | 1,263,096 |
 
 *Operational takeaway*: Because `freeze` and `proposeSwap` are rare incident-response operations executed as direct calls, ~1.96M–2.10M execution gas (~0.0021–0.0023 ETH effective L1 cost at 1 gwei, ~0.021–0.023 ETH at 10 gwei; negligible on L2) is already practical on Ethereum today without waiting for hash-signature precompiles. (Note that SLH-DSA-128s verification gas varies naturally with the message digest due to WOTS+ chain lengths.)
 
