@@ -1,6 +1,6 @@
 # Ethereum Magicians Post Draft — ERC-8286 Reference Implementation & Spec Observations
 
-> **Target venue:** Ethereum Magicians — ERC-8286 (*Modular Accounts for Frame Transactions*) discussion thread
+> **Target venue:** Ethereum Magicians — ERC-8286 (*Modular Accounts for Frame Transactions*) discussion thread: https://ethereum-magicians.org/t/erc-8286-modular-accounts-for-frame-transactions/28695
 > **Status:** Ready to post
 
 ---

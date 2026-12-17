@@ -1,13 +1,13 @@
-# Technical Note for EF Kohaku — Post-Quantum Emergency Killswitch & Capped Single-Slot Migration
+# Technical Note for EF Kohaku (`ethereum/kohaku`) — Post-Quantum Emergency Killswitch & Capped Single-Slot Migration
 
-> **Target audience:** Ethereum Foundation Kohaku / post-quantum wallet security working group
-> **Reference implementation:** `pq-agile-modules` (`src/modules/HybridAgileValidator.sol`, MIT, unaudited research prototype)
+> **Target repository:** `ethereum/kohaku` (GitHub Issue complementing `packages/pq-account`, `#131` ERC-7579 PQValidator, `#256` key rotation gap, and `#408` hash-based prototypes)
+> **Reference implementation:** https://github.com/mnbvcxzz1375/pq-agile-modules (`src/modules/HybridAgileValidator.sol`, MIT, unaudited research prototype)
 
 ---
 
-## 1. Problem: How to Make an Emergency Killswitch Safe When the Owner Is Offline
+## 1. Problem: How to Make an Emergency Killswitch & Key Rotation Safe When the Owner Is Offline
 
-Post-quantum hybrid smart accounts (requiring e.g. `ECC AND Lattice` or `ECC AND Hash`) solve the single-family break problem for *daily* spending, but immediately raise a harder recovery question: **what happens when one algorithm family breaks — or when the emergency recovery key itself is stolen?**
+In `ethereum/kohaku`, `packages/pq-account` highlights both the promise of hybrid pre-quantum + post-quantum validation and the open gap around safe key rotation (`#256`), ERC-7579 modularity (`#131`), and hash-based fallbacks (`#408`). Post-quantum hybrid smart accounts (requiring e.g. `ECC AND Lattice` or `ECC AND Hash`) solve the single-family break problem for *daily* spending, but immediately raise a harder recovery question: **what happens when one algorithm family breaks — or when the emergency recovery key itself is stolen?**
 
 A naive emergency key design fails in one of two ways:
 - **Too weak (freeze-only)**: If the emergency key can only freeze the account, then once a daily family is broken (or a key is lost), the account is permanently bricked unless the compromised family is somehow kept online to sign a migration.

@@ -1,7 +1,7 @@
-# OpenZeppelin `community-contracts` Issue Proposal Draft
+# OpenZeppelin `openzeppelin-accounts` Issue Proposal Draft
 
 > **UNAUDITED / RESEARCH PROTOTYPE.** The reference implementation described below is an unaudited research prototype and must **not** be deployed to Ethereum mainnet or used to custody real assets.
-> **Target repository:** `OpenZeppelin/openzeppelin-community-contracts` (GitHub Issue)
+> **Target repository:** `OpenZeppelin/openzeppelin-accounts` (GitHub Issue; ERC-7579 modules migrated here from `OpenZeppelin/openzeppelin-community-contracts` per `openzeppelin-community-contracts#308`)
 > **Status:** Ready to submit
 
 ---
@@ -14,9 +14,9 @@
 
 ## Motivation & Problem Statement
 
-OpenZeppelin Contracts `v5.7.0` and `community-contracts` already provide strong modular account primitives (`AccountERC7579Hooked`, `SignatureChecker`, `ERC7913P256Verifier`, `ERC7579Multisig`, `ERC7579MultisigWeighted`, and timelocked executors).
+OpenZeppelin Contracts `v5.7.0` and `@openzeppelin/accounts-contracts` (`OpenZeppelin/openzeppelin-accounts`) already provide strong modular account primitives (`OpenAccount`, `AccountERC7579Hooked`, `SignatureChecker`, `ERC7913P256Verifier`, `ERC7579Multisig`, `ERC7579MultisigWeighted`, and ERC-7579 executors). With the recent shift toward stateless hash-based post-quantum verifiers (e.g., `leanSPHINCS` discussed in `openzeppelin-community-contracts#301`), the next missing piece at the account-module layer is a **crypto-agile hybrid validator** that composes classical and post-quantum ERC-7913 verifiers safely.
 
-However, building **crypto-agile post-quantum hybrid accounts** on top of ERC-7579 / ERC-7913 exposes three specific security requirements that threshold multisigs alone do not cover:
+Building **crypto-agile post-quantum hybrid accounts** on top of ERC-7579 / ERC-7913 exposes three specific security requirements that threshold multisigs alone do not cover:
 
 1. **Cryptographic Assumption-Class Diversity (not just signer count/weight)**:
    A 2-of-2 `ERC7579Multisig` with two ECDSA signers (or an ECDSA key + a P-256 passkey) still has a single cryptographic point of failure against a CRQC. Hybrid PQ accounts need an invariant enforced at install and on every key rotation: required slots (`2..4`) must span **`>= 2` distinct hardness assumption classes** (`ECC`, `LATTICE`, `HASH`) with **`>= 1` post-quantum class**, unique ERC-7913 signers, non-EOA signers on PQ slots, and an emergency key distinct from every slot signer.
@@ -35,14 +35,14 @@ However, building **crypto-agile post-quantum hybrid accounts** on top of ERC-75
 
 We built and tested a full MIT-licensed reference implementation built directly on OpenZeppelin `v5.7.0` (`AccountERC7579Hooked`, `SignatureChecker`, `ERC7913P256Verifier`, `EIP712`, ERC-7201 storage): https://github.com/mnbvcxzz1375/pq-agile-modules.
 
-### Core Architecture for `community-contracts`
+### Core Architecture for `@openzeppelin/accounts-contracts`
 
-To keep scope focused and insulated from draft EIP-8141 changes, we propose contributing the **ERC-7579 / ERC-7913 core** as two clean units (with optional EIP-8141 `IFrameValidator` support left to downstream extensions):
+To keep scope focused and insulated from draft EIP-8141 changes, we propose contributing the **ERC-7579 / ERC-7913 core** as two clean units aligned with `OpenZeppelin/openzeppelin-accounts`'s existing `ERC7579Multisig` + `ERC7579MultisigValidator` split (with optional EIP-8141 `IFrameValidator` support left to downstream extensions):
 
 1. **`HybridPolicyLib`** (`src/modules/HybridPolicyLib.sol`, pure library):
    - Maps `AlgoFamily` (`CLASSICAL_ECC`, `LATTICE_MLDSA`, `LATTICE_FALCON`, `HASH_LEANSPHINCS`, `HASH_SLHDSA`) -> `AssumptionClass` (`ECC`, `LATTICE`, `HASH`).
    - Enforces `2 <= slots <= 4`, valid ERC-7913 signer encoding (`len >= 20`, non-zero leading address), uniqueness (`DuplicateSigner`), `>= 2` distinct classes + `>= 1` PQ class (`InsufficientClassDiversity`), irreversible `classicalRetired` check, `HASH_SLHDSA` emergency family constraint, `EmergencySignerMatchesSlot` separation, and bounded timelocks `[1 hours, 30 days]` (`48 hours` default).
-2. **`ERC7579HybridAgileValidator`** (derived from `src/modules/HybridAgileValidator.sol`):
+2. **`ERC7579HybridAgile` / `ERC7579HybridAgileValidator`** (derived from `src/modules/HybridAgileValidator.sol`):
      - **Validation (`validateUserOp`, `isValidSignatureWithSender`)**:
        - Requires every installed slot to be `SlotStatus.ACTIVE`, decodes `abi.encode(bytes[] sigs)` via an internal **zero-copy, overflow-safe calldata slicer (`HybridSigLib.trySliceSignatures`)** that rejects malformed ABI and aliasing memory bombs in O(1) without external self-calls, and verifies each slot strictly via `STATICCALL` (`SignatureChecker.isValidSignatureNowCalldata` for 20 B signers; bounded 32-byte assembly `staticcall` for `>20 B` ERC-7913 verifiers, preventing returnbomb DoS).
        - Computes EIP-712 digests binding `chainId`, validator address, `account`, and `policyEpoch` (`UserOpAuth` / `ERC1271Auth`), returning canonical failure sentinels (`1` / `0xffffffff`) on malformed inputs or reverting verifiers.
@@ -63,7 +63,7 @@ To keep scope focused and insulated from draft EIP-8141 changes, we propose cont
 
 - **ERC-7562 Public 4337 Mempool Caveat**: Real post-quantum EVM verifiers (`ZKNOX_dilithium` invoking an external `f1600` helper contract with 23.6 KB signatures; Skale `SLHDSAVerifier` at ~1.86M gas) do **not** comply with ERC-7562 canonical public 4337 mempool rules. Production ERC-4337 deployments with real PQ verifiers require a private bundler, relaxed-rule bundler, or L2 bundler with elevated verification gas limits. Control-plane actions execute as direct L1/L2 transactions and are exempt from ERC-7562.
 - **Optional On-Chain `IVerifierFamilyRegistry` Attestation**: By default (`verifierRegistry == address(0)`), the validator rejects codeless and EIP-7702 delegated EOAs (`PostQuantumEOASignerNotAllowed`) on all PQ signers/verifiers (both 20 B and `>20 B` ERC-7913), emergency keys, and PQ custom `frameVerifier`s, and enforces enshrined EIP-8141 protocol verifier matching (`0x81a1` ⇒ `ECC`, `0x81a3` ⇒ `HASH`). Accounts wanting strict on-chain enforcement against mislabeled custom verifiers can opt into an append-only, revocable `VerifierFamilyRegistry` (`src/verifiers/VerifierFamilyRegistry.sol`) via `setVerifierRegistry`.
-- **ERC-7739 Host-Account Boundary**: `HybridAgileValidator` intentionally leaves ERC-7739 nested replayable-hash anti-phishing wrapping to the host smart account layer (matching OpenZeppelin's composable `AccountERC7579` architecture).
+- **ERC-7739 Host-Account Boundary**: `HybridAgileValidator` intentionally leaves ERC-7739 nested replayable-hash anti-phishing wrapping to the host smart account layer (matching OpenZeppelin's composable `AccountERC7579` / `OpenAccount` architecture).
 
 ---
 
@@ -90,6 +90,6 @@ All measurements use real NIST verifiers on `solc 0.8.30`, `evm_version = "osaka
 ## Questions for Maintainers
 
 Before opening a trimmed PR, we would appreciate feedback on:
-1. Should this live alongside `ERC7579Multisig` under `contracts/account/modules/` (or as an extension/sibling contract), and should `HybridPolicyLib` be exposed as a reusable library?
-2. Should the control plane be exposed as an abstract mixin (e.g., `ERC7579HybridValidator` + `ERC7579HybridControlPlane`) so accounts that only want static cross-family hybrid validation without the emergency timelock state machine can inherit a minimal base contract?
-3. Are there preferred naming conventions for ERC-7201 storage namespaces and `policyEpoch` EIP-712 typehashes within `community-contracts`?
+1. Should this follow the repo's abstract-base + concrete-validator split (`packages/contracts/src/modules/ERC7579HybridAgile.sol` + `packages/contracts/src/modules/validators/ERC7579HybridAgileValidator.sol`, alongside `ERC7579Multisig` / `ERC7579MultisigValidator`), with `HybridPolicyLib` exposed as a reusable library?
+2. Should the control plane be factored into an optional mixin so accounts that only want static cross-family hybrid validation without the emergency timelock state machine can inherit a minimal base contract?
+3. Would you prefer account-innermost storage mappings (aligning with `openzeppelin-accounts#123`/`#125` and `#122` for ERC-7562 associated storage) alongside ERC-7201 storage namespaces and `policyEpoch` EIP-712 typehashes?

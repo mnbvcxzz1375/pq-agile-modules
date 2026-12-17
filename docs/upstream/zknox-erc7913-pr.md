@@ -1,6 +1,7 @@
 # ZKNox `ETHDILITHIUM` PR Draft — Non-Reverting Commitment-Key ERC-7913 Adapter
 
-> **Target repository:** `ZKNoxHQ/ETHDILITHIUM` (Pull Request against `perf/dot-kernels` or `main`)
+> **Target repository:** `ZKNoxHQ/ETHDILITHIUM` (Pull Request targeting branch **`perf/dot-kernels`** — where `ZKNOX_dilithium` accepts the `21,216 B` flat expanded key directly, unlike `main`'s 20-byte SSTORE2 pointer)
+> **Related upstream context:** Addresses on-chain public-key storage overhead discussed in `ZKNoxHQ/ETHDILITHIUM#30` and complements the ERC-7913 canonical key-length checks from `main` #46 / `test/ethdilithium_pk_length.t.sol`
 > **Pinned upstream commit verified against:** `ZKNoxHQ/ETHDILITHIUM@3c8a728c0fa795678397f1c81fbd8204ca49aae8` (`perf/dot-kernels`, MIT)
 > **Status:** Ready to package as a standalone PR (prototype source: `src/verifiers/ERC7913MlDsa44Adapter.sol`, tests: `test/unit/ERC7913Adapters.t.sol` — see *Standalone PR Packaging Notes* below)
 
@@ -14,7 +15,7 @@
 
 ## Summary
 
-This PR introduces `ERC7913MlDsa44Adapter` (`936 B` runtime bytecode at `optimizer_runs = 200`, MIT), a stateless ERC-7913 (`IERC7913SignatureVerifier`) adapter for `ZKNOX_dilithium` (standard NIST FIPS 204 ML-DSA-44, pure mode, empty context) designed for direct plug-and-play use with OpenZeppelin `SignatureChecker.isValidSignatureNow` and ERC-7579 / ERC-4337 smart accounts.
+This PR introduces `ERC7913MlDsa44Adapter` (`936 B` runtime bytecode at `optimizer_runs = 200`, MIT), a stateless ERC-7913 (`ISigVerifier` / `IERC7913SignatureVerifier`) adapter for `ZKNOX_dilithium` (standard NIST FIPS 204 ML-DSA-44, pure mode, empty context) designed for direct plug-and-play use with OpenZeppelin `SignatureChecker.isValidSignatureNow` and ERC-7579 / ERC-4337 smart accounts. It implements the exact `keccak256(expandedPk)` account commitment pattern documented in `ZKNOX_dilithium.sol`'s NatSpec while adding strict non-reverting ERC-7913 semantics.
 
 ---
 
