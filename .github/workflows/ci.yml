@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  foundry:
+    name: Foundry Format, Lint, Sizes, Yul & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+
+      - name: Check Solidity formatting
+        run: forge fmt --check
+
+      - name: Run Forge linter (deny warnings)
+        run: forge lint --deny warnings
+
+      - name: Build and verify EIP-170/EIP-3860 sizes and split compiler profiles
+        run: |
+          forge build --sizes
+          python3 - <<'PY'
+          import json, glob, sys
+          checks = [
+              ("HybridAgileValidator", 200),
+              ("ReferenceFrameAccount", 200),
+              ("EmbeddedHybridFrameAccount", 200),
+              ("VerifierFamilyRegistry", 200),
+              ("ERC7913MlDsa44Adapter", 200),
+              ("ERC7913SlhDsa128sAdapter", 200),
+              ("ZKNOX_dilithium", 1000000),
+              ("SLHDSAVerifier", 1000000),
+          ]
+          for name, expected_runs in checks:
+              matches = glob.glob(f"out/{name}.sol/{name}*.json")
+              if len(matches) != 1:
+                  print(f"ERROR: expected 1 artifact for {name}, found {matches}", file=sys.stderr)
+                  sys.exit(1)
+              with open(matches[0]) as f:
+                  art = json.load(f)
+              rt = bytes.fromhex(art["deployedBytecode"]["object"].removeprefix("0x"))
+              init = bytes.fromhex(art["bytecode"]["object"].removeprefix("0x"))
+              runs = art["metadata"]["settings"]["optimizer"]["runs"]
+              if len(rt) == 0 or len(rt) > 24576:
+                  print(f"ERROR: {name} runtime size {len(rt)} out of EIP-170 range (1..24576)", file=sys.stderr)
+                  sys.exit(1)
+              if len(init) == 0 or len(init) > 49152:
+                  print(f"ERROR: {name} initcode size {len(init)} out of EIP-3860 range (1..49152)", file=sys.stderr)
+                  sys.exit(1)
+              if runs != expected_runs:
+                  print(f"ERROR: {name} optimizer_runs={runs}, expected {expected_runs}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"OK: {name} runs={runs} runtime={len(rt)} B (EIP-170 margin={24576 - len(rt)} B) init={len(init)} B")
+          PY
+
+      - name: Verify standalone Hegotá Yul adapter (FrameEnvReal.yul)
+        run: |
+          SOLC_BIN=""
+          for candidate in \
+            "${XDG_DATA_HOME:-$HOME/.local/share}/svm/0.8.30/solc-0.8.30" \
+            "${HOME}/.svm/0.8.30/solc-0.8.30" \
+            "$(command -v solc || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SOLC_BIN="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SOLC_BIN" ]; then
+            echo "ERROR: could not locate solc 0.8.30 binary" >&2
+            exit 1
+          fi
+          echo "Compiling FrameEnvReal.yul with $SOLC_BIN"
+          "$SOLC_BIN" --strict-assembly --evm-version osaka --optimize --bin src/frame/FrameEnvReal.yul
+
+      - name: Verify strict MIT boundary and import allowlist in src/
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          allowed_prefixes = ("./", "../", "@openzeppelin/contracts/", "pq-verifier-interface/")
+          import_re = re.compile(r'import\s+(?:[^"\']*from\s+)?["\']([^"\']+)["\']')
+          for p in sorted(pathlib.Path("src").rglob("*")):
+              if p.suffix not in (".sol", ".yul"):
+                  continue
+              text = p.read_text()
+              if "SPDX-License-Identifier: MIT" not in "\n".join(text.splitlines()[:3]):
+                  print(f"ERROR: missing MIT SPDX header in {p}", file=sys.stderr)
+                  sys.exit(1)
+              for m in import_re.finditer(text):
+                  imp = m.group(1)
+                  if not imp.startswith(allowed_prefixes):
+                      print(f"ERROR: disallowed non-MIT/external import {imp!r} in {p}", file=sys.stderr)
+                      sys.exit(1)
+          print("OK: all src/ files have MIT SPDX headers and only allowlisted MIT imports")
+          PY
+
+      - name: Run full Foundry test suite (zero FFI)
+        run: forge test --summary
+
+  hegota-interop:
+    name: Real go-ethereum@hegota-devnet-0 EIP-8141 Interop
+    runs-on: ubuntu-latest
+    needs: foundry
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: false
+
+      - name: Run real Hegotá EVM & public framepool interop suite
+        run: ./scripts/run_hegota_interop.sh

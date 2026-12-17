@@ -18,6 +18,8 @@ library PQFixtureHelper {
 
     error F1600DeployFailed();
     error F1600CodehashMismatch(bytes32 actual, bytes32 expected);
+    error ZknoxDeployFailed();
+    error SlhDsaDeployFailed();
 
     struct MlDsaKey {
         bytes expandedPk;
@@ -52,6 +54,27 @@ library PQFixtureHelper {
         if (helper == address(0)) revert F1600DeployFailed();
         bytes32 actualHash = helper.codehash;
         if (actualHash != F1600_CODEHASH) revert F1600CodehashMismatch(actualHash, F1600_CODEHASH);
+    }
+
+    /// @notice Deploys ZKNox's `ZKNOX_dilithium` from its isolated `pq_verifiers` (`optimizer_runs = 1_000_000`)
+    ///         artifact so test suites stay on the default `optimizer_runs = 200` profile.
+    function deployZknoxDilithium(address f1600Helper) internal returns (address verifier) {
+        bytes memory creationCode = VM.getCode("ZKNOX_dilithium.sol:ZKNOX_dilithium");
+        bytes memory initCode = abi.encodePacked(creationCode, abi.encode(f1600Helper));
+        assembly ("memory-safe") {
+            verifier := create(0, add(initCode, 32), mload(initCode))
+        }
+        if (verifier == address(0) || verifier.code.length == 0) revert ZknoxDeployFailed();
+    }
+
+    /// @notice Deploys Skale's `SLHDSAVerifier` from its isolated `pq_verifiers` (`optimizer_runs = 1_000_000`)
+    ///         artifact so test suites stay on the default `optimizer_runs = 200` profile.
+    function deploySlhDsaVerifier() internal returns (address verifier) {
+        bytes memory initCode = VM.getCode("SLHDSAVerifier.sol:SLHDSAVerifier");
+        assembly ("memory-safe") {
+            verifier := create(0, add(initCode, 32), mload(initCode))
+        }
+        if (verifier == address(0) || verifier.code.length == 0) revert SlhDsaDeployFailed();
     }
 
     /// @notice Loads a named ML-DSA-44 expanded public key and its `keccak256` commitment from fixtures.

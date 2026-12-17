@@ -3,3 +3,5 @@ out/
 cache/
 broadcast/
 scripts/node_modules/
+__pycache__/
+*.pyc

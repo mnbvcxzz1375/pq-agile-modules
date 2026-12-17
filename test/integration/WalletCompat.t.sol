@@ -18,6 +18,7 @@ import {IHybridAgileValidator} from "../../src/interfaces/IHybridAgileValidator.
 import {HybridAgileValidator} from "../../src/modules/HybridAgileValidator.sol";
 import {ReferenceFrameAccount} from "../../src/reference/ReferenceFrameAccount.sol";
 import {MockERC7579Wallet} from "../mocks/MockERC7579Wallet.sol";
+import {PlainOZAccountERC7579} from "../mocks/PlainOZAccountERC7579.sol";
 import {MockFrameEnv} from "../mocks/MockFrameEnv.sol";
 import {MockERC7913Verifier} from "../mocks/MockERC7913Verifier.sol";
 import {MockTarget} from "../mocks/MockTarget.sol";
@@ -25,10 +26,10 @@ import {MockTarget} from "../mocks/MockTarget.sol";
 /// @title WalletCompatTest
 /// @notice Proves `HybridAgileValidator` is wallet-agnostic across heterogeneous ERC-7579 smart accounts:
 ///         installs the EXACT SAME deployed `HybridAgileValidator` instance simultaneously on:
-///         - Wallet A: `ReferenceFrameAccount` (OpenZeppelin `AccountERC7579Hooked` — validator-prefixed nonce
-///           routing + 20-byte validator-prefixed ERC-1271 signatures, Type 1 + Type 11 installed)
+///         - Wallet A: `ReferenceFrameAccount` (OpenZeppelin `AccountERC7579Hooked` + Type 11 frame support)
 ///         - Wallet B: `MockERC7579Wallet` (standalone single-validator ERC-7579 wallet — plain sequential nonce
 ///           routing + unprefixed ERC-1271 signatures, Type 1 installed)
+///         - Wallet C: `PlainOZAccountERC7579` (unmodified upstream OpenZeppelin `AccountERC7579`, Type 1 only)
 ///         and verifies independent UserOp execution (real EntryPoint v0.9), ERC-1271 validation, and complete
 ///         per-account ERC-7201 storage isolation across freeze/swap/retire/uninstall operations.
 contract WalletCompatTest is Test {
@@ -56,6 +57,7 @@ contract WalletCompatTest is Test {
 
     ReferenceFrameAccount internal ozWallet;
     MockERC7579Wallet internal mockWallet;
+    PlainOZAccountERC7579 internal plainOzWallet;
 
     // Wallet A (OZ ReferenceFrameAccount) keys
     uint256 internal constant A_ECC_PK = 0xA001;
@@ -68,6 +70,11 @@ contract WalletCompatTest is Test {
     uint256 internal constant B_PQ_PK = 0xB002;
     uint256 internal constant B_SWAP_PQ_PK = 0xB003;
     uint256 internal constant B_EMERG_PK = 0xB004;
+
+    // Wallet C (unmodified OZ AccountERC7579) keys
+    uint256 internal constant C_ECC_PK = 0xC001;
+    uint256 internal constant C_PQ_PK = 0xC002;
+    uint256 internal constant C_EMERG_PK = 0xC004;
 
     function setUp() public {
         vm.warp(1_700_000_000);
@@ -90,8 +97,15 @@ contract WalletCompatTest is Test {
             abi.encode(_initConfig(B_ECC_PK, B_PQ_PK, bytes12("walletB-pq-1"), B_EMERG_PK, bytes12("walletB-em-1")))
         );
 
+        plainOzWallet = new PlainOZAccountERC7579(address(entryPoint));
+        plainOzWallet.initialize(
+            address(sharedValidator),
+            abi.encode(_initConfig(C_ECC_PK, C_PQ_PK, bytes12("walletC-pq-1"), C_EMERG_PK, bytes12("walletC-em-1")))
+        );
+
         vm.deal(address(ozWallet), 10 ether);
         vm.deal(address(mockWallet), 10 ether);
+        vm.deal(address(plainOzWallet), 10 ether);
     }
 
     // -------------------------------------------------------------------------
@@ -182,34 +196,38 @@ contract WalletCompatTest is Test {
     // Compatibility & Isolation Tests
     // -------------------------------------------------------------------------
 
-    function test_sameValidatorInstance_validatesUserOpsOnBothWalletTypesSimultaneously() public {
+    function test_sameValidatorInstance_validatesUserOpsOnAllThreeWalletsSimultaneously() public {
         // Confirm distinct installation shapes & capabilities on the shared validator instance.
         assertEq(sharedValidator.getPolicy(address(ozWallet)).installCount, 2); // Type 1 + Type 11
         assertEq(sharedValidator.getPolicy(address(mockWallet)).installCount, 1); // Type 1 only
+        assertEq(sharedValidator.getPolicy(address(plainOzWallet)).installCount, 1); // Type 1 only (upstream OZ)
         assertTrue(ozWallet.supportsModule(11));
         assertFalse(mockWallet.supportsModule(11));
+        assertFalse(plainOzWallet.supportsModule(11));
         assertEq(mockWallet.validator(), address(sharedValidator));
         assertTrue(mockWallet.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(sharedValidator), ""));
         assertTrue(ozWallet.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(sharedValidator), ""));
+        assertTrue(plainOzWallet.isModuleInstalled(MODULE_TYPE_VALIDATOR, address(sharedValidator), ""));
 
-        // Wallet A uses OZ validator-prefixed nonce; Wallet B uses plain nonce 0 (no validator address in nonce!).
-        PackedUserOperation[] memory ops = new PackedUserOperation[](2);
+        // Wallet A & C use OZ validator-prefixed nonce; Wallet B uses plain nonce 0 (no validator address in nonce!).
+        PackedUserOperation[] memory ops = new PackedUserOperation[](3);
         ops[0] = _buildSignedUserOp(address(ozWallet), _ozNonce(0), 111, A_ECC_PK, A_PQ_PK);
         ops[1] = _buildSignedUserOp(address(mockWallet), 0, 222, B_ECC_PK, B_PQ_PK);
+        ops[2] = _buildSignedUserOp(address(plainOzWallet), _ozNonce(0), 333, C_ECC_PK, C_PQ_PK);
 
-        // Execute both heterogeneous wallets in a single real EntryPoint v0.9 handleOps bundle.
+        // Execute all three heterogeneous wallets in a single real EntryPoint v0.9 handleOps bundle.
         vm.prank(BUNDLER, BUNDLER);
         entryPoint.handleOps(ops, BENEFICIARY);
 
-        assertEq(mockTarget.callCount(), 2);
-        assertEq(mockTarget.value(), 222);
-        assertEq(mockTarget.lastCaller(), address(mockWallet));
+        assertEq(mockTarget.callCount(), 3);
+        assertEq(mockTarget.value(), 333);
+        assertEq(mockTarget.lastCaller(), address(plainOzWallet));
     }
 
     function test_sameValidatorInstance_validatesERC1271WithDifferentRoutingConventions() public {
         bytes32 msgHash = keccak256("wallet-compat-1271-order");
 
-        // Wallet A (OZ AccountERC7579): expects 20-byte validator prefix before inner signature.
+        // Wallet A (OZ ReferenceFrameAccount): expects 20-byte validator prefix before inner signature.
         bytes32 digestA = sharedValidator.erc1271Digest(address(ozWallet), DAPP_SENDER, msgHash);
         bytes memory innerSigA = _signTwoSlots(A_ECC_PK, A_PQ_PK, digestA);
         bytes memory ozPrefixedSigA = abi.encodePacked(address(sharedValidator), innerSigA);
@@ -219,6 +237,17 @@ contract WalletCompatTest is Test {
         // Unprefixed signature fails on OZ wallet.
         vm.prank(DAPP_SENDER);
         assertEq(ozWallet.isValidSignature(msgHash, innerSigA), ERC1271_INVALID);
+
+        // Wallet C (unmodified upstream OZ AccountERC7579): expects 20-byte validator prefix too.
+        bytes32 digestC = sharedValidator.erc1271Digest(address(plainOzWallet), DAPP_SENDER, msgHash);
+        bytes memory innerSigC = _signTwoSlots(C_ECC_PK, C_PQ_PK, digestC);
+        vm.prank(DAPP_SENDER);
+        assertEq(
+            plainOzWallet.isValidSignature(msgHash, abi.encodePacked(address(sharedValidator), innerSigC)),
+            ERC1271_MAGIC
+        );
+        vm.prank(DAPP_SENDER);
+        assertEq(plainOzWallet.isValidSignature(msgHash, innerSigC), ERC1271_INVALID);
 
         // Wallet B (MockERC7579Wallet): expects raw inner signature with NO 20-byte validator prefix.
         bytes32 digestB = sharedValidator.erc1271Digest(address(mockWallet), DAPP_SENDER, msgHash);
@@ -275,14 +304,27 @@ contract WalletCompatTest is Test {
             ERC1271_INVALID
         );
 
-        // Wallet B (mockWallet) is completely unaffected: UserOp and ERC-1271 both succeed!
+        // Wallet B (mockWallet) and Wallet C (plainOzWallet) are completely unaffected: UserOp and ERC-1271 succeed!
         _handleSingleOp(_buildSignedUserOp(address(mockWallet), 0, 777, B_ECC_PK, B_PQ_PK));
         assertEq(mockTarget.value(), 777);
         assertEq(mockTarget.lastCaller(), address(mockWallet));
 
+        _handleSingleOp(_buildSignedUserOp(address(plainOzWallet), _ozNonce(0), 778, C_ECC_PK, C_PQ_PK));
+        assertEq(mockTarget.value(), 778);
+        assertEq(mockTarget.lastCaller(), address(plainOzWallet));
+
         bytes32 digestB0 = sharedValidator.erc1271Digest(address(mockWallet), DAPP_SENDER, msgHash);
         vm.prank(DAPP_SENDER);
         assertEq(mockWallet.isValidSignature(msgHash, _signTwoSlots(B_ECC_PK, B_PQ_PK, digestB0)), ERC1271_MAGIC);
+
+        bytes32 digestC0 = sharedValidator.erc1271Digest(address(plainOzWallet), DAPP_SENDER, msgHash);
+        vm.prank(DAPP_SENDER);
+        assertEq(
+            plainOzWallet.isValidSignature(
+                msgHash, abi.encodePacked(address(sharedValidator), _signTwoSlots(C_ECC_PK, C_PQ_PK, digestC0))
+            ),
+            ERC1271_MAGIC
+        );
 
         // 2. Complete an emergency swap on Wallet A (Slot 1 -> HASH_SLHDSA).
         IHybridAgileValidator.SlotConfig memory swapSlotA = IHybridAgileValidator.SlotConfig({
@@ -310,19 +352,22 @@ contract WalletCompatTest is Test {
         );
         sharedValidator.confirmSwap(address(ozWallet), _signTwoSlots(A_ECC_PK, A_SWAP_PQ_PK, confirmDigestA));
 
-        // Verify Wallet A advanced epoch=1, ownerNonce=1, emergencyNonce=2, while Wallet B remains at 0/0/0!
+        // Verify Wallet A advanced epoch=1, ownerNonce=1, emergencyNonce=2, while Wallets B & C remain at 0/0/0!
         assertEq(sharedValidator.getPolicy(address(ozWallet)).policyEpoch, 1);
         assertEq(sharedValidator.getPolicy(address(ozWallet)).ownerNonce, 1);
         assertEq(sharedValidator.getPolicy(address(ozWallet)).emergencyNonce, 2);
         assertEq(sharedValidator.getPolicy(address(mockWallet)).policyEpoch, 0);
         assertEq(sharedValidator.getPolicy(address(mockWallet)).ownerNonce, 0);
         assertEq(sharedValidator.getPolicy(address(mockWallet)).emergencyNonce, 0);
+        assertEq(sharedValidator.getPolicy(address(plainOzWallet)).policyEpoch, 0);
+        assertEq(sharedValidator.getPolicy(address(plainOzWallet)).ownerNonce, 0);
+        assertEq(sharedValidator.getPolicy(address(plainOzWallet)).emergencyNonce, 0);
         assertEq(
             uint8(sharedValidator.getSlot(address(mockWallet), 1).config.family),
             uint8(IHybridAgileValidator.AlgoFamily.LATTICE_MLDSA)
         );
 
-        // Both wallets execute UserOps independently after Wallet A's swap.
+        // All three wallets execute UserOps independently after Wallet A's swap.
         _handleSingleOp(_buildSignedUserOp(address(ozWallet), _ozNonce(0), 888, A_ECC_PK, A_SWAP_PQ_PK));
         assertEq(mockTarget.value(), 888);
         assertEq(mockTarget.lastCaller(), address(ozWallet));
@@ -331,7 +376,11 @@ contract WalletCompatTest is Test {
         assertEq(mockTarget.value(), 999);
         assertEq(mockTarget.lastCaller(), address(mockWallet));
 
-        // 3. Reverse isolation: retiring ECC on Wallet B does NOT retire ECC on Wallet A!
+        _handleSingleOp(_buildSignedUserOp(address(plainOzWallet), _ozNonce(1), 1000, C_ECC_PK, C_PQ_PK));
+        assertEq(mockTarget.value(), 1000);
+        assertEq(mockTarget.lastCaller(), address(plainOzWallet));
+
+        // 3. Reverse isolation: retiring ECC on Wallet B does NOT retire ECC on Wallet A or Wallet C!
         IHybridAgileValidator.SlotConfig memory retireSlotB = IHybridAgileValidator.SlotConfig({
             signer: _erc7913Signer(vm.addr(B_SWAP_PQ_PK), bytes12("walletB-slh1")),
             frameVerifier: address(0),
@@ -355,6 +404,7 @@ contract WalletCompatTest is Test {
 
         assertTrue(sharedValidator.getPolicy(address(mockWallet)).classicalRetired);
         assertFalse(sharedValidator.getPolicy(address(ozWallet)).classicalRetired);
+        assertFalse(sharedValidator.getPolicy(address(plainOzWallet)).classicalRetired);
     }
 
     function test_uninstallOnOneWallet_doesNotAffectOtherWallet() public {
@@ -365,13 +415,20 @@ contract WalletCompatTest is Test {
         assertFalse(sharedValidator.isInitialized(address(mockWallet)));
         assertEq(sharedValidator.getPolicy(address(mockWallet)).policyEpoch, 1);
 
-        // Wallet A (ReferenceFrameAccount) remains fully initialized and operational!
+        // Wallet A (ReferenceFrameAccount) and Wallet C (PlainOZAccountERC7579) remain fully operational!
         assertTrue(sharedValidator.isInitialized(address(ozWallet)));
         assertEq(sharedValidator.getPolicy(address(ozWallet)).installCount, 2);
         assertEq(sharedValidator.getPolicy(address(ozWallet)).policyEpoch, 0);
+        assertTrue(sharedValidator.isInitialized(address(plainOzWallet)));
+        assertEq(sharedValidator.getPolicy(address(plainOzWallet)).installCount, 1);
+        assertEq(sharedValidator.getPolicy(address(plainOzWallet)).policyEpoch, 0);
 
         _handleSingleOp(_buildSignedUserOp(address(ozWallet), _ozNonce(0), 404, A_ECC_PK, A_PQ_PK));
         assertEq(mockTarget.value(), 404);
         assertEq(mockTarget.lastCaller(), address(ozWallet));
+
+        _handleSingleOp(_buildSignedUserOp(address(plainOzWallet), _ozNonce(0), 405, C_ECC_PK, C_PQ_PK));
+        assertEq(mockTarget.value(), 405);
+        assertEq(mockTarget.lastCaller(), address(plainOzWallet));
     }
 }

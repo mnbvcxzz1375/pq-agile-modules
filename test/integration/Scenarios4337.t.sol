@@ -13,8 +13,6 @@ import {
 } from "@openzeppelin/contracts/account/utils/draft-ERC7579Utils.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {IERC7579Execution, MODULE_TYPE_VALIDATOR} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
-import {ZKNOX_dilithium} from "ethdilithium/ZKNOX_dilithium.sol";
-import {SLHDSAVerifier} from "slhdsa-solidity/SLHDSAVerifier.sol";
 
 import {FrameConstants} from "../../src/frame/FrameConstants.sol";
 import {IHybridAgileValidator} from "../../src/interfaces/IHybridAgileValidator.sol";
@@ -73,8 +71,8 @@ contract Scenarios4337Test is Test {
 
     // Underlying PQ verifiers (deployed from test contract first so FIXED_DEPLOYER nonces stay pinned).
     address internal f1600Helper;
-    ZKNOX_dilithium internal dilithium;
-    SLHDSAVerifier internal slhVerifier;
+    address internal dilithium;
+    address internal slhVerifier;
 
     // Deterministic CREATE-deployed core contracts (FIXED_DEPLOYER nonces 0..6).
     EntryPoint internal entryPoint;
@@ -111,8 +109,8 @@ contract Scenarios4337Test is Test {
 
         // 1. Deploy underlying PQ verifiers from test contract first (does not touch FIXED_DEPLOYER nonces).
         f1600Helper = PQFixtureHelper.deployF1600Helper();
-        dilithium = new ZKNOX_dilithium(f1600Helper);
-        slhVerifier = new SLHDSAVerifier();
+        dilithium = PQFixtureHelper.deployZknoxDilithium(f1600Helper);
+        slhVerifier = PQFixtureHelper.deploySlhDsaVerifier();
 
         // 2. Deploy core stack deterministically from FIXED_DEPLOYER at nonces 0..6.
         vm.setNonce(FIXED_DEPLOYER, 0);

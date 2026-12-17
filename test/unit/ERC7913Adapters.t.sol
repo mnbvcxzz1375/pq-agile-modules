@@ -4,9 +4,7 @@ pragma solidity ^0.8.30;
 import {Test, console2} from "forge-std/Test.sol";
 import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
-import {ZKNOX_dilithium} from "ethdilithium/ZKNOX_dilithium.sol";
-import {BadPubKeyBlob} from "ethdilithium/ZKNOX_dilithium_core_packed.sol";
-import {SLHDSAVerifier} from "slhdsa-solidity/SLHDSAVerifier.sol";
+import {ISigVerifier} from "InterfaceVerifier/IVerifier.sol";
 import {ERC7913MlDsa44Adapter} from "../../src/verifiers/ERC7913MlDsa44Adapter.sol";
 import {ERC7913SlhDsa128sAdapter} from "../../src/verifiers/ERC7913SlhDsa128sAdapter.sol";
 import {PQFixtureHelper} from "../helpers/PQFixtureHelper.sol";
@@ -66,18 +64,23 @@ contract MockRawReturnVerifier {
     }
 }
 
+interface IZknoxDilithium is ISigVerifier {
+    function f1600Helper() external view returns (address);
+}
+
 contract ERC7913AdaptersTest is Test {
     bytes4 internal constant MAGIC = IERC7913SignatureVerifier.verify.selector;
     bytes4 internal constant INVALID = bytes4(0xffffffff);
+    bytes4 internal constant BAD_PUBKEY_BLOB_SELECTOR = bytes4(keccak256("BadPubKeyBlob()"));
 
     bytes32 internal constant UNIT_DIGEST_1 = keccak256("pq-agile-unit-digest-1");
     bytes32 internal constant UNIT_DIGEST_2 = keccak256("pq-agile-unit-digest-2");
 
     address internal f1600Helper;
-    ZKNOX_dilithium internal dilithium;
+    IZknoxDilithium internal dilithium;
     ERC7913MlDsa44Adapter internal mlDsaAdapter;
 
-    SLHDSAVerifier internal slhVerifier;
+    address internal slhVerifier;
     ERC7913SlhDsa128sAdapter internal slhAdapter;
 
     // Cached unit vectors so fuzz tests avoid re-parsing JSON on every run.
@@ -86,11 +89,11 @@ contract ERC7913AdaptersTest is Test {
 
     function setUp() public {
         f1600Helper = PQFixtureHelper.deployF1600Helper();
-        dilithium = new ZKNOX_dilithium(f1600Helper);
+        dilithium = IZknoxDilithium(PQFixtureHelper.deployZknoxDilithium(f1600Helper));
         mlDsaAdapter = new ERC7913MlDsa44Adapter(address(dilithium));
 
-        slhVerifier = new SLHDSAVerifier();
-        slhAdapter = new ERC7913SlhDsa128sAdapter(address(slhVerifier));
+        slhVerifier = PQFixtureHelper.deploySlhDsaVerifier();
+        slhAdapter = new ERC7913SlhDsa128sAdapter(slhVerifier);
 
         cachedMlVec1 = PQFixtureHelper.loadMlDsaVector("unit_key1_digest1");
         cachedSlhVec1 = PQFixtureHelper.loadSlhDsaVector("unit_emergency1_digest1");
@@ -219,7 +222,7 @@ contract ERC7913AdaptersTest is Test {
         badHeaderPk[7 * 1056 + 31] = 0x21;
         bytes32 badHeaderHash = keccak256(badHeaderPk);
 
-        vm.expectRevert(BadPubKeyBlob.selector);
+        vm.expectRevert(BAD_PUBKEY_BLOB_SELECTOR);
         dilithium.verify(badHeaderPk, v1.digest, v1.signature);
 
         // Adapter catches inner revert via staticcall and returns 0xffffffff without reverting (S9).
@@ -234,7 +237,7 @@ contract ERC7913AdaptersTest is Test {
         // Case B: All-zero 21,216-byte blob whose keccak256 matches `key` also triggers BadPubKeyBlob().
         bytes memory zeroPk = new bytes(21216);
         bytes32 zeroHash = keccak256(zeroPk);
-        vm.expectRevert(BadPubKeyBlob.selector);
+        vm.expectRevert(BAD_PUBKEY_BLOB_SELECTOR);
         dilithium.verify(zeroPk, v1.digest, v1.signature);
         assertEq(
             mlDsaAdapter.verify(abi.encodePacked(zeroHash), v1.digest, abi.encodePacked(zeroPk, v1.signature)), INVALID

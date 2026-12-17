@@ -19,6 +19,7 @@ import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet
 import {FrameConstants} from "../frame/FrameConstants.sol";
 import {FrameEnvLib} from "../frame/FrameEnvLib.sol";
 import {IERC8286FrameAccount, IFrameValidator} from "../interfaces/IERC8286FrameAccount.sol";
+import {HybridSigLib} from "../modules/HybridSigLib.sol";
 
 // Pinned to EIP-8141: ethereum/EIPs@2a8d5a46622e01fe04eb602965c33fdd1cc6d57f (2026-12-11)
 // Pinned to ERC-8286: ethereum/ERCs@30bfdf9cd3c6c31eb180dded09c2e162a2c248e2 (2026-09-13)
@@ -38,7 +39,7 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
     // Errors
     // -------------------------------------------------------------------------
 
-    /// @dev Thrown at construction if `frameEnv_` is the zero address or has no deployed code.
+    /// @dev Thrown at construction if `frameEnv_` is the zero address, has no deployed code, or is an EIP-7702 EOA.
     error InvalidFrameEnv();
 
     /// @dev Thrown at construction if `entryPoint_` is set to EIP-8141's unauthenticated `0xaa` caller (S7).
@@ -92,7 +93,7 @@ contract ReferenceFrameAccount is AccountERC7579Hooked, IERC8286FrameAccount {
     /// @param useDelegateApprove_ Set `true` for `FrameEnvReal.yul` (`DELEGATECALL`), `false` for `MockFrameEnv` (`CALL`).
     /// @param entryPoint_ Optional ERC-4337 EntryPoint override (`address(0)` defaults to `ERC4337Utils.ENTRYPOINT_V09`).
     constructor(address frameEnv_, bool useDelegateApprove_, address entryPoint_) {
-        if (frameEnv_ == address(0) || frameEnv_.code.length == 0) {
+        if (frameEnv_ == address(0) || frameEnv_.code.length == 0 || HybridSigLib.isEip7702Delegated(frameEnv_)) {
             revert InvalidFrameEnv();
         }
         if (entryPoint_ == FrameConstants.ENTRY_POINT) {
